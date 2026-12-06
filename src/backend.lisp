@@ -503,38 +503,52 @@ through a temp file (pushed on the TEMPS cell) so nothing is decoded."
     #-sb-thread
     (error "pipe capture needs threads")))
 
+(defun %make-deadline (timeout)
+  "A deadline cell for TIMEOUT seconds from now, or NIL for no timeout. Shared
+by every wait of one call; CONTINUE moves it."
+  (when timeout
+    (list timeout (+ (get-internal-real-time)
+                     (ceiling (* timeout internal-time-units-per-second))))))
+
+(defun %deadline-passed-p (deadline)
+  (>= (get-internal-real-time) (second deadline)))
+
+(defun %signal-timeout (handle deadline what)
+  "PROCESS-TIMEOUT-ERROR for HANDLE. CONTINUE gives DEADLINE another timeout from now."
+  (let ((timeout (first deadline)))
+    (restart-case
+        (error 'process-protocol:process-timeout-error
+               :command (handle-command handle) :timeout timeout :process handle)
+      (continue ()
+        :report (lambda (s) (format s "Wait another ~a seconds for ~a." timeout what))
+        (setf (second deadline)
+              (+ (get-internal-real-time)
+                 (ceiling (* timeout internal-time-units-per-second))))
+        nil))))
+
 (defun %drain-done-p (thread)
   #+sb-thread (not (sb-thread:thread-alive-p thread))
   #-sb-thread (declare (ignore thread)) #-sb-thread t)
 
-(defun %join-drain (thread handle timeout command)
+(defun %join-drain (thread handle deadline command)
   "THREAD's octets (empty for NIL). Waits for EOF: every writer of the pipe (the
-child and any descendant that kept it) has closed it. With TIMEOUT, polls and
-signals PROCESS-TIMEOUT-ERROR + CONTINUE each time it expires."
+child and any descendant that kept it) has closed it. DEADLINE (%MAKE-DEADLINE)
+is shared with the child wait; on expiry PROCESS-TIMEOUT-ERROR + CONTINUE."
   (if (null thread)
       (%empty-octets)
       (let ((result
               #+sb-thread
-              (if (null timeout)
+              (if (null deadline)
                   (sb-thread:join-thread thread :default nil)
                   (loop
-                    (let ((deadline (+ (get-internal-real-time)
-                                       (ceiling (* timeout internal-time-units-per-second))))
-                          (pause 0.001))
+                    (let ((pause 0.001))
                       (loop until (or (%drain-done-p thread)
-                                      (>= (get-internal-real-time) deadline))
+                                      (%deadline-passed-p deadline))
                             do (sleep pause)
                                (setf pause (min 0.05 (* pause 2))))
                       (when (%drain-done-p thread)
                         (return (sb-thread:join-thread thread :default nil)))
-                      (restart-case
-                          (error 'process-protocol:process-timeout-error
-                                 :command (handle-command handle) :timeout timeout
-                                 :process handle)
-                        (continue ()
-                          :report (lambda (s)
-                                    (format s "Wait another ~a seconds for the output." timeout))
-                          nil)))))
+                      (%signal-timeout handle deadline "the output"))))
               #-sb-thread nil))
         (typecase result
           (octets result)
@@ -548,33 +562,27 @@ signals PROCESS-TIMEOUT-ERROR + CONTINUE each time it expires."
     (setf (handle-exit-code% handle) code)
     code))
 
-(defun %wait-until (handle seconds)
-  "Poll HANDLE for SECONDS. → exit code, or NIL when still running."
+(defun %wait-until (handle deadline)
+  "Poll HANDLE until DEADLINE (%MAKE-DEADLINE). → exit code, or NIL when still running."
   (let ((info (handle-info handle))
-        (deadline (+ (get-internal-real-time)
-                     (ceiling (* seconds internal-time-units-per-second))))
         (pause 0.001))
     (loop
       (unless (uiop:process-alive-p info)
         (return (%reap handle)))
-      (when (>= (get-internal-real-time) deadline)
+      (when (%deadline-passed-p deadline)
         (return nil))
       (sleep pause)
       (setf pause (min 0.05 (* pause 2))))))
 
-(defun %wait (handle timeout)
-  "Exit code of HANDLE. With TIMEOUT, PROCESS-TIMEOUT-ERROR + CONTINUE each time it expires."
-  (if (null timeout)
+(defun %wait (handle deadline)
+  "Exit code of HANDLE. With DEADLINE (%MAKE-DEADLINE), PROCESS-TIMEOUT-ERROR +
+CONTINUE each time it passes."
+  (if (null deadline)
       (%reap handle)
       (loop
-        (let ((code (%wait-until handle timeout)))
+        (let ((code (%wait-until handle deadline)))
           (when code (return code))
-          (restart-case
-              (error 'process-protocol:process-timeout-error
-                     :command (handle-command handle) :timeout timeout :process handle)
-            (continue ()
-              :report (lambda (s) (format s "Wait another ~a seconds for the process." timeout))
-              nil))))))
+          (%signal-timeout handle deadline "the process")))))
 
 (defun %kill-and-reap (handle)
   "Kill HANDLE (its tree when launched with :PROCESS-GROUP T) and reap it."
@@ -627,10 +635,12 @@ signals PROCESS-TIMEOUT-ERROR + CONTINUE each time it expires."
                   (out-drain (when pipes (%start-drain (uiop:process-info-output info))))
                   (err-drain (when pipes (%start-drain (uiop:process-info-error-output info)))))
              (setf handle (%make-handle command info process-group))
-             (let ((code (%wait handle timeout)))
+             ;; One deadline for the child and both pipes (#19).
+             (let* ((deadline (%make-deadline timeout))
+                    (code (%wait handle deadline)))
                (if pipes
-                   (let ((out (%join-drain out-drain handle timeout command))
-                         (err (%join-drain err-drain handle timeout command)))
+                   (let ((out (%join-drain out-drain handle deadline command))
+                         (err (%join-drain err-drain handle deadline command)))
                      (setf finished t)
                      (values code
                              (%decode out out-kind encoding command)
@@ -676,7 +686,7 @@ signals PROCESS-TIMEOUT-ERROR + CONTINUE each time it expires."
 (defmethod process-protocol:process-wait ((handle uiop-process-handle) &key timeout)
   (check-type timeout (or null (real 0)))
   (or (handle-exit-code% handle)
-      (%wait handle timeout)))
+      (%wait handle (%make-deadline timeout))))
 
 (defmethod process-protocol:process-kill ((handle uiop-process-handle) &key force tree)
   (cond

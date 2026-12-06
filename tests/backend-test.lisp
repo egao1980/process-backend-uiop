@@ -242,6 +242,39 @@ under bash."
       (ok (zerop code))
       (ok (equalp (octets 111 107) out)))))
 
+;;; One deadline across the child wait and the pipe joins (#19).
+;;; sh exits after 1 s; its background subshell holds stdout until 2 s.
+;;; Each stage fits in 1.5 s, the whole run does not.
+
+(defparameter *staged-script* "(sleep 2; printf x) & sleep 1")
+
+(deftest run-timeout-spans-pipe-joins
+  (with-programs ("sh" "sleep" "printf")
+    (if (not (process-backend-uiop::%pipe-capture-p))
+        (skip "pipe capture needs threads")
+        (let ((start (get-internal-real-time)))
+          (ok (signals (process-protocol:run (list "sh" "-c" *staged-script*)
+                                             :timeout 1.5)
+                       'process-protocol:process-timeout-error))
+          (ok (< (/ (- (get-internal-real-time) start)
+                    internal-time-units-per-second)
+                 1.9)
+              "signalled at the shared deadline")))))
+
+(deftest run-timeout-continue-extends-deadline
+  (with-programs ("sh" "sleep" "printf")
+    (if (not (process-backend-uiop::%pipe-capture-p))
+        (skip "pipe capture needs threads")
+        (let ((count 0))
+          (multiple-value-bind (code out)
+              (handler-bind ((process-protocol:process-timeout-error
+                               (lambda (c) (incf count) (continue c))))
+                (process-protocol:run (list "sh" "-c" *staged-script*)
+                                      :timeout 1.5))
+            (ok (eql 0 code))
+            (ok (equalp (octets 120) out))
+            (ok (= 1 count) "one continue covers the rest of the run"))))))
+
 (deftest wait-timeout-leaves-child
   (with-programs ("sleep")
     (let ((h (process-protocol:launch '("sleep" "30"))))
