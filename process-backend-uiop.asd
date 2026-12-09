@@ -1,7 +1,7 @@
 (defsystem "process-backend-uiop"
   :version "0.3.5"
   :description "UIOP backend for process-protocol"
-  :author "egao1980"
+  :author "Nikolai Matiushev"
   :license "MIT"
   :depends-on ((:version "process-protocol" "0.4.0") "babel")
 
