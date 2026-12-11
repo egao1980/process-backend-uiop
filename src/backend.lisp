@@ -240,7 +240,37 @@ a quote is left unchanged too: CreateProcess would get it unquoted.)"
      (sb-alien:extern-alien "TerminateJobObject"
                             (function sb-alien:int sb-alien:system-area-pointer
                                       (sb-alien:unsigned 32)))
-     job 1)))
+     job 1))
+  (defun %job-active-processes (job)
+    "ActiveProcesses of JOB (QueryInformationJobObject,
+JobObjectBasicAccountingInformation = 1), or NIL when the query fails."
+    ;; JOBOBJECT_BASIC_ACCOUNTING_INFORMATION: 4 LARGE_INTEGERs, then DWORDs
+    ;; TotalPageFaultCount, TotalProcesses, ActiveProcesses (DWORD 10), ...
+    (let ((info (make-array 12 :element-type '(unsigned-byte 32) :initial-element 0)))
+      (sb-sys:with-pinned-objects (info)
+        (when (/= 0 (sb-alien:alien-funcall
+                     (sb-alien:extern-alien "QueryInformationJobObject"
+                                            (function sb-alien:int
+                                                      sb-alien:system-area-pointer
+                                                      sb-alien:int
+                                                      sb-alien:system-area-pointer
+                                                      (sb-alien:unsigned 32)
+                                                      sb-alien:system-area-pointer))
+                     job 1 (sb-sys:vector-sap info) 48 (sb-sys:int-sap 0)))
+          (aref info 10)))))
+  (defun %end-job (job &optional (timeout 10))
+    "Terminate JOB, then wait up to TIMEOUT seconds until no process is left in
+it. TerminateJobObject returns at once; until the processes exit they hold
+their working directory (egao1980/lisp-mcp#56). → T when the job is empty."
+    (%terminate-job job)
+    (let ((deadline (+ (get-internal-real-time)
+                       (* timeout internal-time-units-per-second))))
+      (loop
+        (let ((n (%job-active-processes job)))
+          (cond ((null n) (return nil))
+                ((zerop n) (return t))
+                ((>= (get-internal-real-time) deadline) (return nil))))
+        (sleep 0.02)))))
 
 (defun %attach-job (handle)
   "Windows (SBCL): put HANDLE's child in a new job object; the handle's
@@ -395,7 +425,7 @@ Elsewhere: just THUNK."
       ((null pid) (%kill-child handle force))
       ((and (process-protocol:windows-p) (handle-job handle))
        ;; The job outlives the child while any descendant runs.
-       #+(and sbcl (or win32 windows)) (%terminate-job (handle-job handle)))
+       #+(and sbcl (or win32 windows)) (%end-job (handle-job handle)))
       ((process-protocol:windows-p)
        ;; Parent pids are walked now: only while the child runs is its pid ours.
        (when (uiop:process-alive-p (handle-info handle))

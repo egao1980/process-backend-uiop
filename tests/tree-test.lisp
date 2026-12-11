@@ -212,6 +212,35 @@ fallback misses an MSYS grandchild whose Windows parent pid is gone
         (uiop:delete-file-if-exists marker)
         (uiop:delete-file-if-exists pidfile)))))
 
+(deftest tree-kill-releases-working-directory
+  ;; egao1980/lisp-mcp#56: kill :tree t returns once the tree is gone, so its
+  ;; working directory can be deleted at once (Windows: the job is empty).
+  (with-tree-kill ("sh" "sleep")
+    (let* ((dir (uiop:ensure-directory-pathname (marker-path "cwd")))
+           (h nil))
+      (ensure-directories-exist dir)
+      (unwind-protect
+           (progn
+             (setf h (process-protocol:launch
+                      '("sh" "-c" "echo started; sleep 100 & sleep 100 & sleep 100")
+                      :process-group t :directory dir))
+             (ok (search "started" (or (read-line (process-protocol:stdout h) nil) "")))
+             (process-protocol:kill h :tree t)
+             #+(and sbcl (or win32 windows))
+             (let ((job (process-backend-uiop::handle-job h)))
+               (ok job "the child is in a job object")
+               (when job
+                 (ok (eql 0 (process-backend-uiop::%job-active-processes job))
+                     "no process is left in the job")))
+             (ok (handler-case (progn (uiop:delete-directory-tree dir :validate t) t)
+                   (error (c) (format nil "~a" c)))
+                 "the working directory is deleted right after the kill")
+             (ng (probe-file dir)))
+        (when h
+          (ignore-errors (process-protocol:kill h :tree t :force t))
+          (reap h))
+        (ignore-errors (uiop:delete-directory-tree dir :validate t :if-does-not-exist :ignore))))))
+
 #-(or win32 windows)
 (deftest process-group-refuses-inherited-stdin
   ;; SBCL only moves the child to a new group when stdin is not inherited.
