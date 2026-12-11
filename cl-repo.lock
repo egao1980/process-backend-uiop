@@ -29,4 +29,4 @@
 ;;; the project files this lock was resolved from
 (:inputs
  (("process-backend-uiop.asd"
-   "sha256:ce0839f3e07754b5ecfb28d8e88f5829132cae3df95782bf7a259e04573d7fa7")))
+   "sha256:3094493a2023be67b618fa0644dd42b3256d9817cdc7d9aba65d9ba568788a94")))
