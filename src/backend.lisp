@@ -16,6 +16,9 @@
                   :documentation "T when launched with :PROCESS-GROUP T (Unix: PID is the group id).")
    (job :initarg :job :initform nil :reader handle-job
         :documentation "Windows (SBCL): the job object holding the child's tree, or NIL.")
+   (reap-lock :initform #+sbcl (sb-thread:make-mutex :name "process reap") #-sbcl nil
+              :reader handle-reap-lock
+              :documentation "SBCL: held while reaping (%REAP, #24).")
    (exit-code :initform nil :accessor handle-exit-code%)))
 
 (deftype octets () '(vector (unsigned-byte 8)))
@@ -588,9 +591,16 @@ is shared with the child wait; on expiry PROCESS-TIMEOUT-ERROR + CONTINUE."
 ;;; Waiting
 
 (defun %reap (handle)
-  (let ((code (uiop:wait-process (handle-info handle))))
-    (setf (handle-exit-code% handle) code)
-    code))
+  "Reap HANDLE once; later and concurrent calls get the cached exit code.
+SBCL (#24): PROCESS-WAIT keeps its wake pipe on the process object but
+registers the pipe's fd handler in the calling thread only; a second thread
+reaping the same process closes the first thread's pipe under its handler, and
+that thread's next serve-event (a stdin read) fails with a bad descriptor."
+  (flet ((reap ()
+           (or (handle-exit-code% handle)
+               (setf (handle-exit-code% handle) (uiop:wait-process (handle-info handle))))))
+    #+sbcl (sb-thread:with-mutex ((handle-reap-lock handle)) (reap))
+    #-sbcl (reap)))
 
 (defun %wait-until (handle deadline)
   "Poll HANDLE until DEADLINE (%MAKE-DEADLINE). → exit code, or NIL when still running."

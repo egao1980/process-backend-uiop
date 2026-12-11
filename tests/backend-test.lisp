@@ -70,6 +70,30 @@ under bash."
     (ok (zerop (process-protocol:wait h)))
     (ng (process-protocol:alive-p h))))
 
+;;; #24: one thread waits, another reaps the same handle the moment it exits.
+;;; SBCL's PROCESS-WAIT pipe belongs to the process, its fd handler to the
+;;; waiting thread: a second reaper closed it under that thread, whose next
+;;; serve-event then failed ("bad file descriptor"). ~97 % of rounds before.
+#+(and sbcl (not (or win32 windows)))
+(deftest concurrent-waits-on-one-handle
+  (let ((bad 0))
+    (dotimes (i 50)
+      (let* ((h (process-protocol:launch '("sleep" "0.01") :input :stream))
+             (waiter (sb-thread:make-thread
+                      (lambda ()
+                        (handler-case (progn (process-protocol:wait h)
+                                        ;; as a stdin read would
+                                        (sb-sys:serve-all-events 0.001)
+                                        nil)
+                          (error (e) e)))))
+             (reaper (sb-thread:make-thread
+                      (lambda ()
+                        (loop while (process-protocol:alive-p h))
+                        (process-protocol:wait h)))))
+        (when (sb-thread:join-thread waiter) (incf bad))
+        (sb-thread:join-thread reaper)))
+    (ok (zerop bad) "the waiting thread's serve-event stays usable")))
+
 (deftest backend-bound
   (ok (typep process-protocol:*process-backend*
              'process-backend-uiop:uiop-process-backend)))
