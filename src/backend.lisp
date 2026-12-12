@@ -300,9 +300,21 @@ finalizer closes the job handle. Elsewhere, or when that fails: HANDLE as is."
           (member input '(t :interactive)))
      (%group-error command ":process-group t needs a non-inherited :input (SBCL keeps a child that shares the terminal's stdin in the parent's group)"))))
 
+(defun %info-pid (info)
+  "INFO's process id. ABCL: Process.pid() (Java 9+); UIOP's PROCESS-INFO-PID
+goes through ABCL's SYS:PROCESS-PID, which reads a private field by
+reflection and fails on Java 17+ (InaccessibleObjectException) unless the
+JVM runs with --add-opens java.base/java.lang=ALL-UNNAMED."
+  #+abcl
+  (let ((process (slot-value info 'uiop/launch-program::process)))
+    (or (ignore-errors (java:jcall "pid" (sys::process-jprocess process)))
+        (uiop:process-info-pid info)))
+  #-abcl
+  (uiop:process-info-pid info))
+
 (defun %make-handle (command info process-group)
   "A handle for INFO. With PROCESS-GROUP on Unix, verify the child leads its group."
-  (let* ((pid (uiop:process-info-pid info))
+  (let* ((pid (%info-pid info))
          (handle (make-instance 'uiop-process-handle
                                 :command command :info info :pid pid
                                 :process-group (and process-group t))))
