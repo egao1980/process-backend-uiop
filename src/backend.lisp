@@ -261,19 +261,75 @@ JobObjectBasicAccountingInformation = 1), or NIL when the query fails."
                                                       sb-alien:system-area-pointer))
                      job 1 (sb-sys:vector-sap info) 48 (sb-sys:int-sap 0)))
           (aref info 10)))))
+  (defun %job-process-ids (job)
+    "Ids of the processes in JOB, at most 256 (QueryInformationJobObject,
+JobObjectBasicProcessIdList = 3)."
+    ;; JOBOBJECT_BASIC_PROCESS_ID_LIST: DWORD NumberOfAssignedProcesses, DWORD
+    ;; NumberOfProcessIdsInList, then ULONG_PTR ProcessIdList[] from byte 8.
+    ;; A full buffer fails with ERROR_MORE_DATA but still holds what fits.
+    (let* ((stride (/ sb-vm:n-word-bytes 4))
+           (capacity 256)
+           (info (make-array (+ 2 (* stride capacity))
+                             :element-type '(unsigned-byte 32) :initial-element 0)))
+      (sb-sys:with-pinned-objects (info)
+        (sb-alien:alien-funcall
+         (sb-alien:extern-alien "QueryInformationJobObject"
+                                (function sb-alien:int
+                                          sb-alien:system-area-pointer
+                                          sb-alien:int
+                                          sb-alien:system-area-pointer
+                                          (sb-alien:unsigned 32)
+                                          sb-alien:system-area-pointer))
+         job 3 (sb-sys:vector-sap info) (* 4 (length info)) (sb-sys:int-sap 0)))
+      (loop for i below (min (aref info 1) capacity)
+            collect (aref info (+ 2 (* stride i))))))
+  (defun %open-for-wait (pid)
+    "A SYNCHRONIZE handle on process PID, or NIL."
+    (let ((process (sb-alien:alien-funcall
+                    (sb-alien:extern-alien "OpenProcess"
+                                           (function sb-alien:system-area-pointer
+                                                     (sb-alien:unsigned 32)
+                                                     sb-alien:int
+                                                     (sb-alien:unsigned 32)))
+                    #x00100000 0 pid)))
+      (unless (%null-sap-p process) process)))
+  (defun %wait-for-object (handle milliseconds)
+    "WaitForSingleObject(HANDLE, MILLISECONDS). → T when HANDLE is signalled."
+    (zerop (sb-alien:alien-funcall
+            (sb-alien:extern-alien "WaitForSingleObject"
+                                   (function (sb-alien:unsigned 32)
+                                             sb-alien:system-area-pointer
+                                             (sb-alien:unsigned 32)))
+            handle milliseconds)))
   (defun %end-job (job &optional (timeout 10))
-    "Terminate JOB, then wait up to TIMEOUT seconds until no process is left in
-it. TerminateJobObject returns at once; until the processes exit they hold
-their working directory (egao1980/lisp-mcp#56). → T when the job is empty."
-    (%terminate-job job)
-    (let ((deadline (+ (get-internal-real-time)
-                       (* timeout internal-time-units-per-second))))
-      (loop
-        (let ((n (%job-active-processes job)))
-          (cond ((null n) (return nil))
-                ((zerop n) (return t))
-                ((>= (get-internal-real-time) deadline) (return nil))))
-        (sleep 0.02)))))
+    "Terminate JOB, then wait up to TIMEOUT seconds until every process in it is
+gone. TerminateJobObject returns at once; until the processes exit they hold
+their working directory and open files (egao1980/lisp-mcp#56, #21). The job's
+ActiveProcesses count can drop before a process has closed its handles, so
+the processes in the job are opened first and each is waited on: a process
+object is signalled only after its handles are closed and its image is
+unmapped. → T when the job is empty and those processes are gone."
+    (let* ((deadline (+ (get-internal-real-time)
+                        (* timeout internal-time-units-per-second)))
+           (handles (loop for pid in (%job-process-ids job)
+                          for handle = (%open-for-wait pid)
+                          when handle collect handle)))
+      (flet ((remaining-ms ()
+               (max 0 (floor (* 1000 (- deadline (get-internal-real-time)))
+                             internal-time-units-per-second))))
+        (unwind-protect
+             (progn
+               (%terminate-job job)
+               (let ((exited (every (lambda (handle)
+                                      (%wait-for-object handle (remaining-ms)))
+                                    handles)))
+                 (loop
+                   (let ((n (%job-active-processes job)))
+                     (cond ((null n) (return nil))
+                           ((zerop n) (return exited))
+                           ((>= (get-internal-real-time) deadline) (return nil))))
+                   (sleep 0.02))))
+          (mapc #'%close-handle handles))))))
 
 (defun %attach-job (handle)
   "Windows (SBCL): put HANDLE's child in a new job object; the handle's
