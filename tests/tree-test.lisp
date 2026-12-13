@@ -241,6 +241,39 @@ fallback misses an MSYS grandchild whose Windows parent pid is gone
           (reap h))
         (ignore-errors (uiop:delete-directory-tree dir :validate t :if-does-not-exist :ignore))))))
 
+(deftest tree-kill-releases-open-files
+  ;; #21: once kill :tree t and wait return, no process of the tree holds a
+  ;; file: a file a grandchild has open is deleted at once (Windows locks open
+  ;; files). Outer cmd → inner cmd (owns the redirect) → ping; a few rounds
+  ;; to catch the race.
+  (if (not (and (windows-p) (process-protocol:supports-p :process-group)))
+      (skip "Windows only: open files block deletion there")
+      (dotimes (round 5)
+        (let ((file (marker-path "open"))
+              (h nil))
+          (unwind-protect
+               (progn
+                 (setf h (process-protocol:launch
+                          (list "cmd.exe" "/d" "/s" "/c"
+                                (format nil "cmd /d /c ping -n 100 127.0.0.1 ^> \"~a\""
+                                        (uiop:native-namestring file)))
+                          :process-group t))
+                 (ok (wait-for (lambda ()
+                                 (let ((p (probe-file file)))
+                                   (and p (with-open-file (s p :if-does-not-exist nil)
+                                            (and s (plusp (file-length s)))))))
+                               10)
+                     "the grandchild writes the file")
+                 (process-protocol:kill h :tree t :force t)
+                 (reap h)
+                 (ok (handler-case (progn (delete-file file) t)
+                       (error (c) (format nil "~a" c)))
+                     (format nil "round ~d: the file is deleted right after kill + wait" round)))
+            (when h
+              (ignore-errors (process-protocol:kill h :tree t :force t))
+              (reap h))
+            (ignore-errors (uiop:delete-file-if-exists file)))))))
+
 #-(or win32 windows)
 (deftest process-group-refuses-inherited-stdin
   ;; SBCL only moves the child to a new group when stdin is not inherited.
