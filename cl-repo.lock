@@ -1,21 +1,21 @@
 ;;; cl-repo.lock -- auto-generated, do not edit
 ((:system "alexandria" :version "1.0.1" :index-digest
-  "sha256:bf8a088cb72d10749fba2ad60f9896e47b2e7dd93a2bd590ff02bf214d04ed09"
+  "sha256:9911ad7e48f6dde324bcea5abf0110412c18450f26ae44f1b22da48220d5bdd9"
   :registry "https://ghcr.io")
  (:system "babel" :version "0.5.0" :index-digest
-  "sha256:d983791b1f2b1116fc23e003dede3beb0df1546bdf3872d35153be2d1e47e013"
+  "sha256:57e33b96535b3d9ba3cc6b0da918d1e8901475b84add68357242740874e41303"
   :registry "https://ghcr.io")
  (:system "bordeaux-threads" :version "0.9.4" :index-digest
-  "sha256:d8a0e4c91b78100a7b11595c2b954ab34c0ed2650686bedf5ee3b6b6fcb446f3"
+  "sha256:7de2fc87062f9ea71e63c210116f549b31255149109c5372d0373c24b89d2642"
   :registry "https://ghcr.io")
  (:system "cl-ppcre" :version "2.1.2" :index-digest
-  "sha256:87838d0bb421286e3e8797b5068f45750d1ff9c529af2758b5349731ea55ccdb"
+  "sha256:4704e130bfb2d0ba0c6b3e6a33004b8e42a041b10ffe8f91cd819d641d79b094"
   :registry "https://ghcr.io")
  (:system "dissect" :version "1.0.0" :index-digest
-  "sha256:ad260c48c9d7e7551f83c25d859ac1ad1c708e24c11ef727ddc675658f1b1d2c"
+  "sha256:64c43441ed71b129ec7972e9f62279bfdb0c781a1c95441e781be98732ad9c6b"
   :registry "https://ghcr.io")
- (:system "process-protocol" :version "0.5.1" :index-digest
-  "sha256:9d41e9f19c2379d408208f8be5701b34ae3ff2c2b122b97928d533f14a9787a0"
+ (:system "process-protocol" :version "0.7.0" :index-digest
+  "sha256:9734dda54a4cc74eb7b37bd73e6b27d7c4a51b3a8f9f6bdf5da7fc32d93abba1"
   :registry "https://ghcr.io")
  (:system "rove" :version "0.13.3" :index-digest
   "sha256:0091f1a087230a6e0b7f916c4a6305b4d601ed5ac44029f2b92a3eaed7a5b51e"
