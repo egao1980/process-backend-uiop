@@ -701,6 +701,41 @@ CONTINUE each time it passes."
 
 ;;; Protocol methods
 
+;;; Launch :directory retry (egao1980/process-backend-uiop#22).
+;;;
+;;; macOS CI (SBCL 2.6.11): run-program's child chdir failed now and then with
+;;; "Bad address" while other threads ran; the directory was there. Cause not
+;;; found yet. The child fails before exec, so nothing ran: launch again, a few
+;;; times, while the directory exists. Other errors pass through.
+
+(defparameter *chdir-retries* 3
+  "Extra launch attempts after a failed child chdir.")
+
+(defun %chdir-failure-p (condition)
+  "True when CONDITION is SBCL run-program's child chdir failure."
+  #+sbcl (and (typep condition 'simple-error)
+              (equal (simple-condition-format-control condition)
+                     "Couldn't change directory to ~S: ~A"))
+  #-sbcl (progn condition nil))
+
+(defun %call-with-chdir-retry (directory thunk)
+  "Call THUNK (it launches one child in DIRECTORY); retry a failed child chdir."
+  (if (null directory)
+      (funcall thunk)
+      (loop for attempt from 0
+            do (block try
+                 (handler-bind
+                     ((error (lambda (c)
+                               (when (and (< attempt *chdir-retries*)
+                                          (%chdir-failure-p c)
+                                          (uiop:directory-exists-p directory))
+                                 (return-from try)))))
+                   (return (funcall thunk))))
+               (sleep (* 0.01 (expt 2 attempt))))))
+
+(defmacro with-chdir-retry ((directory) &body body)
+  `(%call-with-chdir-retry ,directory (lambda () ,@body)))
+
 (defmethod process-protocol:backend-run
     ((backend uiop-process-backend) command
      &key input (output :octets) (error-output :octets error-output-p) (error nil error-p)
@@ -729,15 +764,16 @@ CONTINUE each time it passes."
                   (info (let ((out-spec (if (and pipes out-kind) :stream out-file))
                               (err-spec (if (and pipes err-kind) :stream err-file)))
                           (handler-case
-                              (with-private-std-handles (in out-spec err-spec)
-                                (apply #'uiop:launch-program cmd
-                                       :input in
-                                       :output out-spec
-                                       :error-output err-spec
-                                       (append (when pipes
-                                                 (list :element-type '(unsigned-byte 8)))
-                                               (when directory (list :directory directory))
-                                               env-keys)))
+                              (with-chdir-retry (directory)
+                                (with-private-std-handles (in out-spec err-spec)
+                                  (apply #'uiop:launch-program cmd
+                                         :input in
+                                         :output out-spec
+                                         :error-output err-spec
+                                         (append (when pipes
+                                                   (list :element-type '(unsigned-byte 8)))
+                                                 (when directory (list :directory directory))
+                                                 env-keys))))
                             (error (c) (%wrap command "cannot run program" c)))))
                   ;; Drain before anything can block: a full pipe stalls the child.
                   (out-drain (when pipes (%start-drain (uiop:process-info-output info))))
@@ -779,15 +815,16 @@ CONTINUE each time it passes."
            (let ((in (or input :stream))
                  (out (or output :stream))
                  (err (or error-output :stream)))
-             (with-private-std-handles (in out err)
-               (apply #'uiop:launch-program cmd
-                      :input in
-                      :output out
-                      :error-output err
-                      :element-type element-type
-                      :external-format external-format
-                      (append (when directory (list :directory directory))
-                              env-keys))))
+             (with-chdir-retry (directory)
+               (with-private-std-handles (in out err)
+                 (apply #'uiop:launch-program cmd
+                        :input in
+                        :output out
+                        :error-output err
+                        :element-type element-type
+                        :external-format external-format
+                        (append (when directory (list :directory directory))
+                                env-keys)))))
          (error (c) (%wrap command "cannot run program" c)))
        process-group))))
 

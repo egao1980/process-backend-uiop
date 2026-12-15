@@ -21,7 +21,12 @@
     (error (c) (format nil "ERROR: ~a" c))))
 
 (defun %same-dir-p (got want)
-  (string= (string-right-trim "/\\" got) (string-right-trim "/\\" want)))
+  "GOT names the directory WANT. Compares the last component: Windows may
+print a short (8.3) form of the parent path."
+  (flet ((leaf (s) (let* ((s (string-right-trim "/\\" s))
+                          (i (position-if (lambda (c) (find c "/\\")) s :from-end t)))
+                     (if i (subseq s (1+ i)) s))))
+    (string-equal (leaf got) (leaf want))))
 
 #+sb-thread
 (defun %directory-stress (dir seconds)
@@ -65,3 +70,22 @@ compiles. Values: the launch count and the unexpected results."
            (ok (null bad) (format nil "~d of ~d children not in the directory; first: ~a"
                                   (length bad) count (first bad))))
       (uiop:delete-directory-tree dir :validate t :if-does-not-exist :ignore))))
+
+(deftest launch-directory-failure-still-signals
+  (ok (signals (process-protocol:launch (%pwd-command)
+                                        :directory (uiop:ensure-directory-pathname
+                                                    (marker-path "missing")))
+               'process-protocol:process-error)
+      "a missing directory: process-error")
+  (if (windows-p)
+      (skip "no chmod 000 directory on Windows")
+      (let ((dir (uiop:ensure-directory-pathname (marker-path "noperm"))))
+        (ensure-directories-exist dir)
+        (unwind-protect
+             (progn
+               (process-protocol:run (list "chmod" "000" (uiop:native-namestring dir)))
+               (ok (signals (process-protocol:launch (%pwd-command) :directory dir)
+                            'process-protocol:process-error)
+                   "a directory the child cannot enter: process-error after the bounded retries"))
+          (process-protocol:run (list "chmod" "755" (uiop:native-namestring dir)))
+          (uiop:delete-directory-tree dir :validate t :if-does-not-exist :ignore)))))
