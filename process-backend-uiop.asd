@@ -1,5 +1,5 @@
 (defsystem "process-backend-uiop"
-  :version "0.3.9"
+  :version "0.3.10"
   :description "UIOP backend for process-protocol"
   :author "Nikolai Matiushev"
   :license "MIT"
@@ -18,7 +18,8 @@
   :components ((:file "package")
                (:file "backend-test")
                (:file "tree-test")
-               (:file "inherit-test"))
+               (:file "inherit-test")
+               (:file "directory-test"))
   :perform (test-op (o c)
              (unless (symbol-call :rove :run c)
                (error "tests failed for ~A" (component-name c)))))
