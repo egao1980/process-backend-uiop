@@ -75,12 +75,20 @@ compiles. Values: the launch count and the unexpected results."
   (multiple-value-bind (code out) (process-protocol:run '("id" "-u") :output :string)
     (and (eql code 0) (string= (string-trim '(#\Newline #\Return #\Space) out) "0"))))
 
+(defun %launch-warnings (dir)
+  "Launch a pwd in DIR. Values: the condition class signalled (or NIL) and
+the number of warnings on the way."
+  (let ((warnings 0))
+    (handler-bind ((warning (lambda (w) (incf warnings) (muffle-warning w))))
+      (handler-case (progn (process-protocol:process-wait (process-protocol:launch (%pwd-command) :directory dir))
+                      (values nil warnings))
+        (process-protocol:process-error () (values 'process-protocol:process-error warnings))))))
+
 (deftest launch-directory-failure-still-signals
-  (ok (signals (process-protocol:launch (%pwd-command)
-                                        :directory (uiop:ensure-directory-pathname
-                                                    (marker-path "missing")))
-               'process-protocol:process-error)
-      "a missing directory: process-error")
+  (multiple-value-bind (signalled warnings)
+      (%launch-warnings (uiop:ensure-directory-pathname (marker-path "missing")))
+    (ok (eq signalled 'process-protocol:process-error) "a missing directory: process-error")
+    (ok (zerop warnings) "a missing directory: no retry"))
   (cond
     ((windows-p) (skip "no chmod 000 directory on Windows"))
     ((%root-p) (skip "root enters a chmod 000 directory"))
@@ -90,8 +98,9 @@ compiles. Values: the launch count and the unexpected results."
        (unwind-protect
             (progn
               (process-protocol:run (list "chmod" "000" (uiop:native-namestring dir)))
-              (ok (signals (process-protocol:launch (%pwd-command) :directory dir)
-                           'process-protocol:process-error)
-                  "a directory the child cannot enter: process-error after the bounded retries"))
+              (multiple-value-bind (signalled warnings) (%launch-warnings dir)
+                (ok (eq signalled 'process-protocol:process-error)
+                    "a directory the child cannot enter: process-error")
+                (ok (zerop warnings) "EACCES is not retried: only EFAULT is (#29)")))
          (process-protocol:run (list "chmod" "755" (uiop:native-namestring dir)))
          (uiop:delete-directory-tree dir :validate t :if-does-not-exist :ignore))))))

@@ -701,25 +701,36 @@ CONTINUE each time it passes."
 
 ;;; Protocol methods
 
-;;; Launch :directory retry (egao1980/process-backend-uiop#22).
+;;; Launch :directory retry (egao1980/process-backend-uiop#22, #29).
 ;;;
-;;; macOS CI (SBCL 2.6.11): run-program's child chdir failed now and then with
-;;; "Bad address" while other threads ran; the directory was there. Cause not
-;;; found yet. The child fails before exec, so nothing ran: launch again, a few
-;;; times, while the directory exists. Other errors pass through.
+;;; macOS CI, 2026-12-11 (SBCL 2.6.11 darwin-jit, cl-stack-micro image spawns):
+;;; run-program's child chdir failed now and then with EFAULT ("Bad address")
+;;; while the directory was there. Root cause not found; not seen again.
+;;; Ruled out (#29): errno clobbering (the child's errno arrives intact), GC
+;;; moving or freeing the path (pinned; NUL-terminated base-string), MAP_JIT
+;;; pages after fork, darwin-jit's munmap/mmap page remap (gap widened to 3 ms),
+;;; signals in the child before exec, launchd fd limits, concurrent
+;;; process-wait fd churn. No repro in ~25k local launches, 2.4k stress
+;;; launches and 73 cl-stack-micro spawns on the same CI slot.
+;;; So: retry only EFAULT, a few times, while the directory exists; the child
+;;; failed before exec, so nothing ran. Each retry warns, so CI logs show it.
+;;; Other chdir errors (EACCES, ENOENT) signal at once.
 
 (defparameter *chdir-retries* 3
   "Extra launch attempts after a failed child chdir.")
 
-(defun %chdir-failure-p (condition)
-  "True when CONDITION is SBCL run-program's child chdir failure."
+(defun %chdir-efault-p (condition)
+  "True when CONDITION is SBCL run-program's child chdir failure with EFAULT."
   #+sbcl (and (typep condition 'simple-error)
               (equal (simple-condition-format-control condition)
-                     "Couldn't change directory to ~S: ~A"))
+                     "Couldn't change directory to ~S: ~A")
+              (equal (second (simple-condition-format-arguments condition))
+                     (sb-int:strerror 14)))
   #-sbcl (progn condition nil))
 
 (defun %call-with-chdir-retry (directory thunk)
-  "Call THUNK (it launches one child in DIRECTORY); retry a failed child chdir."
+  "Call THUNK (it launches one child in DIRECTORY); retry a child chdir that
+failed with EFAULT, with a warning each time."
   (if (null directory)
       (funcall thunk)
       (loop for attempt from 0
@@ -727,8 +738,10 @@ CONTINUE each time it passes."
                  (handler-bind
                      ((error (lambda (c)
                                (when (and (< attempt *chdir-retries*)
-                                          (%chdir-failure-p c)
+                                          (%chdir-efault-p c)
                                           (uiop:directory-exists-p directory))
+                                 (warn "process-backend-uiop: ~a; retry ~d of ~d (egao1980/process-backend-uiop#29)"
+                                       c (1+ attempt) *chdir-retries*)
                                  (return-from try)))))
                    (return (funcall thunk))))
                (sleep (* 0.01 (expt 2 attempt))))))
