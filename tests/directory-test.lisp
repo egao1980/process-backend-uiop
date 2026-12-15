@@ -71,21 +71,27 @@ compiles. Values: the launch count and the unexpected results."
                                   (length bad) count (first bad))))
       (uiop:delete-directory-tree dir :validate t :if-does-not-exist :ignore))))
 
+(defun %root-p ()
+  (multiple-value-bind (code out) (process-protocol:run '("id" "-u") :output :string)
+    (and (eql code 0) (string= (string-trim '(#\Newline #\Return #\Space) out) "0"))))
+
 (deftest launch-directory-failure-still-signals
   (ok (signals (process-protocol:launch (%pwd-command)
                                         :directory (uiop:ensure-directory-pathname
                                                     (marker-path "missing")))
                'process-protocol:process-error)
       "a missing directory: process-error")
-  (if (windows-p)
-      (skip "no chmod 000 directory on Windows")
-      (let ((dir (uiop:ensure-directory-pathname (marker-path "noperm"))))
-        (ensure-directories-exist dir)
-        (unwind-protect
-             (progn
-               (process-protocol:run (list "chmod" "000" (uiop:native-namestring dir)))
-               (ok (signals (process-protocol:launch (%pwd-command) :directory dir)
-                            'process-protocol:process-error)
-                   "a directory the child cannot enter: process-error after the bounded retries"))
-          (process-protocol:run (list "chmod" "755" (uiop:native-namestring dir)))
-          (uiop:delete-directory-tree dir :validate t :if-does-not-exist :ignore)))))
+  (cond
+    ((windows-p) (skip "no chmod 000 directory on Windows"))
+    ((%root-p) (skip "root enters a chmod 000 directory"))
+    (t
+     (let ((dir (uiop:ensure-directory-pathname (marker-path "noperm"))))
+       (ensure-directories-exist dir)
+       (unwind-protect
+            (progn
+              (process-protocol:run (list "chmod" "000" (uiop:native-namestring dir)))
+              (ok (signals (process-protocol:launch (%pwd-command) :directory dir)
+                           'process-protocol:process-error)
+                  "a directory the child cannot enter: process-error after the bounded retries"))
+         (process-protocol:run (list "chmod" "755" (uiop:native-namestring dir)))
+         (uiop:delete-directory-tree dir :validate t :if-does-not-exist :ignore))))))
