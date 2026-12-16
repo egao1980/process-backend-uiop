@@ -31,4 +31,4 @@
 ;;; the project files this lock was resolved from
 (:inputs
  (("process-backend-uiop.asd"
-   "sha256:5ff0c1229c00fdfab3cc6ac664ff3bcee7e5c1405693c568acabbf43dc7acc33")))
+   "sha256:b0fca7b05c8690120cfd6142057284500ee802b02b43124b079c0d8644a9df7c")))

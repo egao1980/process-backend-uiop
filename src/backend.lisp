@@ -140,10 +140,38 @@ a quote is left unchanged too: CreateProcess would get it unquoted.)"
                 (loop for name in unsets append (list "-u" name)))
             (process-protocol:environment-strings entries))))
 
-(defun %command-and-env (command shell env env-mode)
+#+(or ccl ecl)
+(defun %check-program-present (command directory)
+  "On Unix these Lisps report exec failure as an ordinary child exit.
+Check for a missing file before launching, without guessing from the status
+or stderr. Leave actual executable selection and permissions to exec."
+  (let ((program (first command)))
+    (when (and (uiop:os-unix-p) (stringp program))
+      (flet ((resolve-dir (dir base)
+               (if (or (null dir) (equal dir ""))
+                   base
+                   (uiop:merge-pathnames*
+                    (uiop:ensure-directory-pathname
+                     (if (pathnamep dir) dir (uiop:parse-native-namestring dir)))
+                    base))))
+        (let ((cwd (resolve-dir directory (uiop:getcwd)))
+              (file (uiop:parse-native-namestring program)))
+          (unless (if (find #\/ program)
+                      (uiop:file-exists-p (uiop:merge-pathnames* file cwd))
+                      (loop for entry in (uiop:split-string (or (uiop:getenv "PATH") "/usr/bin:/bin")
+                                                            :separator ":")
+                            for dir = (resolve-dir entry cwd)
+                            thereis (uiop:file-exists-p (uiop:merge-pathnames* file dir))))
+            (error 'process-protocol:process-error :command command
+                                                   :message (format nil "program not found: ~a" program))))))))
+
+(defun %command-and-env (command shell env env-mode directory)
   "→ (values uiop-command extra-launch-keys)."
+  (declare (ignorable directory))
   (check-type env-mode (member :merge :replace))
   (let ((cmd (%normalize-command command shell)))
+    #+(or ccl ecl)
+    (when (consp cmd) (%check-program-present cmd directory))
     (if (and (null env) (eq env-mode :merge))
         (values cmd '())
         (let ((base (%inherited-environment)))
@@ -767,51 +795,51 @@ failed with EFAULT, with a warning each time."
          (temps (list '()))
          (handle nil)
          (finished nil))
-    (multiple-value-bind (cmd env-keys) (%command-and-env command shell env env-mode)
-      (unwind-protect
-           (let* ((in (%input-file input encoding temps))
-                  (out-file (when (and out-kind (not pipes))
-                              (car (push (%temp-file "process-out") (car temps)))))
-                  (err-file (when (and err-kind (not pipes))
-                              (car (push (%temp-file "process-err") (car temps)))))
-                  (info (let ((out-spec (if (and pipes out-kind) :stream out-file))
-                              (err-spec (if (and pipes err-kind) :stream err-file)))
-                          (handler-case
-                              (with-chdir-retry (directory)
-                                (with-private-std-handles (in out-spec err-spec)
-                                  (apply #'uiop:launch-program cmd
-                                         :input in
-                                         :output out-spec
-                                         :error-output err-spec
-                                         (append (when pipes
-                                                   (list :element-type '(unsigned-byte 8)))
-                                                 (when directory (list :directory directory))
-                                                 env-keys))))
-                            (error (c) (%wrap command "cannot run program" c)))))
-                  ;; Drain before anything can block: a full pipe stalls the child.
-                  (out-drain (when pipes (%start-drain (uiop:process-info-output info))))
-                  (err-drain (when pipes (%start-drain (uiop:process-info-error-output info)))))
-             (setf handle (%make-handle command info process-group))
-             ;; One deadline for the child and both pipes (#19).
-             (let* ((deadline (%make-deadline timeout))
-                    (code (%wait handle deadline)))
-               (if pipes
-                   (let ((out (%join-drain out-drain handle deadline command))
-                         (err (%join-drain err-drain handle deadline command)))
-                     (setf finished t)
-                     (values code
-                             (%decode out out-kind encoding command)
-                             (%decode err err-kind encoding command)))
-                   (progn
-                     (setf finished t)
-                     (values code
-                             (%capture out-file out-kind encoding command)
-                             (%capture err-file err-kind encoding command))))))
-        ;; Leaving early (timeout, unwind) kills the child (its tree with
-        ;; :PROCESS-GROUP T), which closes the pipes: the drain threads end.
-        (when (and handle (not finished))
-          (%kill-and-reap handle))
-        (mapc #'uiop:delete-file-if-exists (car temps))))))
+        (multiple-value-bind (cmd env-keys) (%command-and-env command shell env env-mode directory)
+          (unwind-protect
+               (let* ((in (%input-file input encoding temps))
+                      (out-file (when (and out-kind (not pipes))
+                                  (car (push (%temp-file "process-out") (car temps)))))
+                      (err-file (when (and err-kind (not pipes))
+                                  (car (push (%temp-file "process-err") (car temps)))))
+                      (info (let ((out-spec (if (and pipes out-kind) :stream out-file))
+                                  (err-spec (if (and pipes err-kind) :stream err-file)))
+                              (handler-case
+                                  (with-chdir-retry (directory)
+                                    (with-private-std-handles (in out-spec err-spec)
+                                      (apply #'uiop:launch-program cmd
+                                             :input in
+                                             :output out-spec
+                                             :error-output err-spec
+                                             (append (when pipes
+                                                       (list :element-type '(unsigned-byte 8)))
+                                                     (when directory (list :directory directory))
+                                                     env-keys))))
+                                (error (c) (%wrap command "cannot run program" c)))))
+                      ;; Drain before anything can block: a full pipe stalls the child.
+                      (out-drain (when pipes (%start-drain (uiop:process-info-output info))))
+                      (err-drain (when pipes (%start-drain (uiop:process-info-error-output info)))))
+                     (setf handle (%make-handle command info process-group))
+                     ;; One deadline for the child and both pipes (#19).
+                     (let* ((deadline (%make-deadline timeout))
+                            (code (%wait handle deadline)))
+                           (if pipes
+                               (let ((out (%join-drain out-drain handle deadline command))
+                                     (err (%join-drain err-drain handle deadline command)))
+                                 (setf finished t)
+                                 (values code
+                                         (%decode out out-kind encoding command)
+                                         (%decode err err-kind encoding command)))
+                               (progn
+                                 (setf finished t)
+                                 (values code
+                                         (%capture out-file out-kind encoding command)
+                                         (%capture err-file err-kind encoding command))))))
+            ;; Leaving early (timeout, unwind) kills the child (its tree with
+            ;; :PROCESS-GROUP T), which closes the pipes: the drain threads end.
+            (when (and handle (not finished))
+              (%kill-and-reap handle))
+            (mapc #'uiop:delete-file-if-exists (car temps))))))
 
 (defmethod process-protocol:backend-launch
     ((backend uiop-process-backend) command
@@ -821,7 +849,7 @@ failed with EFAULT, with a warning each time."
   (when process-group (%check-group-request command input))
   (let ((element-type (process-protocol:normalize-element-type element-type))
         (error-output (if error-output-p error-output error)))
-    (multiple-value-bind (cmd env-keys) (%command-and-env command shell env env-mode)
+    (multiple-value-bind (cmd env-keys) (%command-and-env command shell env env-mode directory)
       (%make-handle
        command
        (handler-case
@@ -875,10 +903,20 @@ failed with EFAULT, with a warning each time."
   (uiop:process-alive-p (handle-info handle)))
 
 (defmethod process-protocol:process-stdin ((handle uiop-process-handle))
-  (uiop:process-info-input (handle-info handle)))
+  ;; ECL can return the same two-way stream for both pipes. Closing
+  ;; the wrapper invalidates stdout without delivering EOF to the child.
+  (let* ((info (handle-info handle))
+         (stream (uiop:process-info-input info)))
+        (if (and (typep stream 'two-way-stream) (eq stream (uiop:process-info-output info)))
+            (two-way-stream-output-stream stream)
+            stream)))
 
 (defmethod process-protocol:process-stdout ((handle uiop-process-handle))
-  (uiop:process-info-output (handle-info handle)))
+  (let* ((info (handle-info handle))
+         (stream (uiop:process-info-output info)))
+        (if (and (typep stream 'two-way-stream) (eq stream (uiop:process-info-input info)))
+            (two-way-stream-input-stream stream)
+            stream)))
 
 (defmethod process-protocol:process-stderr ((handle uiop-process-handle))
   (uiop:process-info-error-output (handle-info handle)))
