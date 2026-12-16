@@ -8,7 +8,7 @@
 runner has sh / cat / printf / sleep from Git for Windows when tests run
 under bash."
   (let ((exts (if (windows-p) '(".exe" "") '(""))))
-    (loop for dir in (uiop:split-string (or (uiop:getenv "PATH") "")
+    (loop for dir in (uiop:split-string (or (process-protocol:environment-variable "PATH") "")
                                         :separator (if (windows-p) ";" ":"))
           thereis (and (plusp (length dir))
                        (loop for ext in exts
@@ -28,7 +28,7 @@ under bash."
   (coerce bytes '(simple-array (unsigned-byte 8) (*))))
 
 (defun utf8 (octets)
-  (babel:octets-to-string octets :encoding :utf-8))
+  (encoding-protocol:decode-octets octets :encoding :utf-8))
 
 (defun call-with-parent-env (name value thunk)
   (let ((old (process-protocol:environment-variable name)))
@@ -73,19 +73,19 @@ under bash."
   (let ((bad 0))
     (dotimes (i 50)
       (let* ((h (process-protocol:launch '("sleep" "0.01") :input :stream))
-             (waiter (sb-thread:make-thread
+             (waiter (stack-concurrency:make-thread
                       (lambda ()
                         (handler-case (progn (process-protocol:wait h)
                                         ;; as a stdin read would
                                         (sb-sys:serve-all-events 0.001)
                                         nil)
                           (error (e) e)))))
-             (reaper (sb-thread:make-thread
+             (reaper (stack-concurrency:make-thread
                       (lambda ()
                         (loop while (process-protocol:alive-p h))
                         (process-protocol:wait h)))))
-        (when (sb-thread:join-thread waiter) (incf bad))
-        (sb-thread:join-thread reaper)))
+        (when (stack-concurrency:join-thread waiter) (incf bad))
+        (stack-concurrency:join-thread reaper)))
     (ok (zerop bad) "the waiting thread's serve-event stays usable")))
 
 (deftest backend-bound
@@ -110,6 +110,16 @@ under bash."
       (ok (zerop code))
       (ok (equalp (octets) out))
       (ok (equalp (octets 120 0 255) err)))))
+
+(deftest concurrent-waits-return-the-same-exit-code
+  (with-programs ("sh")
+    (let* ((handle (process-protocol:launch '("sh" "-c" "exit 17")))
+           (waiters (loop repeat 2
+                          collect (stack-concurrency:make-thread
+                                   (lambda () (process-protocol:wait handle))))))
+      (dolist (waiter waiters)
+        (ok (eql 17 (stack-concurrency:join-thread waiter :timeout 5))))
+      (ok (eql 17 (process-protocol:wait handle))))))
 
 (deftest run-binary-input
   (with-programs ("cat")
@@ -174,7 +184,7 @@ under bash."
 
 (deftest env-merges-home-survives
   (with-programs ("sh")
-    (let ((home (uiop:getenv "HOME")))
+    (let ((home (process-protocol:environment-variable "HOME")))
       (ok (equal "1" (child-var "FOO" :env '(("FOO" . "1")))))
       (if (and home (not (windows-p)))
           (ok (equal home (child-var "HOME" :env '(("FOO" . "1")))))
@@ -197,7 +207,7 @@ under bash."
                          ;; Windows programs need these to start at all.
                          (when (windows-p)
                            (loop for name in '("SYSTEMROOT" "PATH")
-                                 for value = (uiop:getenv name)
+                                 for value = (process-protocol:environment-variable name)
                                  when value collect (cons name value))))))
         (ok (equal "1" (child-var "ONLY" :env env :env-mode :replace)))
         ;; On Unix ENV has no PATH: "sh" was still found through the parent's PATH.
@@ -394,7 +404,7 @@ under bash."
         (ok (equal "\"quoted & kept\""
                    (child '("cmd.exe" "/d" "/s" "/c" "echo" "\"quoted & kept\""))))
         (ok (equal "two words"
-                   (child (list (or (uiop:getenv "COMSPEC") "CMD.EXE")
+                   (child (list (or (process-protocol:environment-variable "COMSPEC") "CMD.EXE")
                                 "/d" "/C" "echo" "two" "words"))))
         (ok (search "kept open" (child '("cmd" "/d" "/k" "echo" "kept" "open")
                                        (format nil "exit 0~c~%" #\Return))))
