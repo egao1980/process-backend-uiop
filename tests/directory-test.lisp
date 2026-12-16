@@ -33,30 +33,30 @@ print a short (8.3) form of the parent path."
   "Launch in DIR from 4 threads for SECONDS while 2 threads cons and 1
 compiles. Values: the launch count and the unexpected results."
   (let* ((stop nil)
-         (lock (sb-thread:make-mutex))
+         (lock (stack-concurrency:make-lock))
          (count 0)
          (bad '())
          (want (uiop:native-namestring (truename dir)))
          (deadline (+ (get-internal-real-time) (* seconds internal-time-units-per-second)))
          (noise (append
                  (loop repeat 2 collect
-                   (sb-thread:make-thread
+                   (stack-concurrency:make-thread
                     (lambda () (loop until stop do (make-list 5000) (make-string 3000)))))
-                 (list (sb-thread:make-thread
+                 (list (stack-concurrency:make-thread
                         (lambda () (loop for i from 0 until stop
                                          do (compile nil `(lambda (x) (+ x ,i))))))))))
     (unwind-protect
-         (mapc #'sb-thread:join-thread
+         (mapc #'stack-concurrency:join-thread
                (loop repeat 4 collect
-                 (sb-thread:make-thread
+                 (stack-concurrency:make-thread
                   (lambda ()
                     (loop while (< (get-internal-real-time) deadline)
                           do (let ((got (%launch-in (copy-seq (namestring dir)))))
-                               (sb-thread:with-mutex (lock)
+                               (stack-concurrency:with-lock (lock)
                                  (incf count)
                                  (unless (%same-dir-p got want) (push got bad)))))))))
       (setf stop t)
-      (mapc #'sb-thread:join-thread noise))
+      (mapc #'stack-concurrency:join-thread noise))
     (values count bad)))
 
 (deftest launch-directory-under-load

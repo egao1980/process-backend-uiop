@@ -77,13 +77,13 @@
            (ok (eql 0 (process-protocol:wait child :timeout 60)) "the child exited")
            (when sleeper
              (ok (pid-alive-p sleeper) "the sleeper still runs"))
-           (setf reader (sb-thread:make-thread
+           (setf reader (stack-concurrency:make-thread
                          (lambda ()
                            (handler-case (progn (loop while (read-line out nil nil)) :eof)
                              (error () :error)))
                          :name "inherit-test reader"))
-           (ok (wait-for (lambda () (not (sb-thread:thread-alive-p reader))) 20)
+           (ok (wait-for (lambda () (not (stack-concurrency:thread-alive-p reader))) 20)
                "the child's stdout reached EOF while the sleeper runs"))
       (when sleeper (%kill-pid sleeper))
-      (when (and reader (sb-thread:thread-alive-p reader))
-        (ignore-errors (sb-thread:join-thread reader :default nil :timeout 30))))))
+      (when (and reader (stack-concurrency:thread-alive-p reader))
+        (ignore-errors (stack-concurrency:join-thread reader :timeout 30))))))

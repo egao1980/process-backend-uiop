@@ -16,9 +16,9 @@
                   :documentation "T when launched with :PROCESS-GROUP T (Unix: PID is the group id).")
    (job :initarg :job :initform nil :reader handle-job
         :documentation "Windows (SBCL): the job object holding the child's tree, or NIL.")
-   (reap-lock :initform #+sbcl (sb-thread:make-mutex :name "process reap") #-sbcl nil
+   (reap-lock :initform (stack-concurrency:make-lock :name "process reap")
               :reader handle-reap-lock
-              :documentation "SBCL: held while reaping (%REAP, #24).")
+              :documentation "Held while reaping (%REAP, #24).")
    (exit-code :initform nil :accessor handle-exit-code%)))
 
 (deftype octets () '(vector (unsigned-byte 8)))
@@ -27,7 +27,7 @@
   (make-array 0 :element-type '(unsigned-byte 8)))
 
 (defun %encoding (external-format)
-  "Babel encoding name for EXTERNAL-FORMAT (a keyword, or a list headed by one)."
+  "Encoding name for EXTERNAL-FORMAT (a keyword, or a list headed by one)."
   (if (consp external-format) (first external-format) external-format))
 
 (defun %wrap (command message cause)
@@ -158,7 +158,7 @@ or stderr. Leave actual executable selection and permissions to exec."
               (file (uiop:parse-native-namestring program)))
           (unless (if (find #\/ program)
                       (uiop:file-exists-p (uiop:merge-pathnames* file cwd))
-                      (loop for entry in (uiop:split-string (or (uiop:getenv "PATH") "/usr/bin:/bin")
+                      (loop for entry in (uiop:split-string (or (process-protocol:environment-variable "PATH") "/usr/bin:/bin")
                                                             :separator ":")
                             for dir = (resolve-dir entry cwd)
                             thereis (uiop:file-exists-p (uiop:merge-pathnames* file dir))))
@@ -441,7 +441,7 @@ child this image's own standard stream."
 
 #+(and sbcl (or win32 windows))
 (progn
-  (defvar *std-handle-lock* (sb-thread:make-mutex :name "process-backend-uiop std handles"))
+  (defvar *std-handle-guard* (stack-concurrency:make-recursive-lock :name "process-backend-uiop std handles"))
 
   (defconstant +handle-flag-inherit+ 1)
 
@@ -490,7 +490,7 @@ Elsewhere: just THUNK."
   #+(and sbcl (or win32 windows))
   (if (some #'streamp specs)
       (funcall thunk)
-      (sb-thread:with-recursive-lock (*std-handle-lock*)
+      (stack-concurrency:with-lock (*std-handle-guard*)
         (let* ((handles (loop for i below 3 collect (%std-handle i)))
                (kept (loop for h in handles for spec in specs
                            when (and h (%std-spec-inherited-p spec)) collect h))
@@ -563,7 +563,7 @@ Elsewhere: just THUNK."
               while (plusp n)
               do (loop for i below n do (vector-push-extend (aref buf i) out)))
         (coerce out '(simple-array (unsigned-byte 8) (*))))
-      (babel:string-to-octets (uiop:slurp-stream-string stream) :encoding encoding)))
+      (encoding-protocol:encode-to-octets (uiop:slurp-stream-string stream) :encoding encoding)))
 
 (defun %input-file (input encoding temps)
   "INPUT as a UIOP :INPUT argument. String / octets / stream content goes
@@ -574,7 +574,7 @@ through a temp file (pushed on the TEMPS cell) so nothing is decoded."
              (%write-octets octets p))))
     (typecase input
       (null nil)
-      (string (temp (babel:string-to-octets input :encoding encoding)))
+      (string (temp (encoding-protocol:encode-to-octets input :encoding encoding)))
       (octets (temp input))
       (stream (temp (%stream-octets input encoding)))
       (t input))))
@@ -585,8 +585,8 @@ through a temp file (pushed on the TEMPS cell) so nothing is decoded."
     ((nil) (%empty-octets))
     (:octets octets)
     (:string
-     (handler-case (babel:octets-to-string octets :encoding encoding)
-       (babel-encodings:character-decoding-error (c)
+     (handler-case (encoding-protocol:decode-octets octets :encoding encoding)
+       (encoding-protocol:encoding-error (c)
          (%wrap command (format nil "cannot decode output as ~a" encoding) c))))))
 
 (defun %capture (path kind encoding command)
@@ -601,8 +601,9 @@ through a temp file (pushed on the TEMPS cell) so nothing is decoded."
 ;;; A pipe has no path to deny. Without threads, temp files as before.
 
 (defun %pipe-capture-p ()
-  #+sb-thread t
-  #-sb-thread nil)
+  ;; UIOP must expose independent binary stdout and stderr streams.
+  ;; ECL's bundled UIOP combines them, so keep file capture there.
+  (member (stack-concurrency:concurrency-implementation) '(:sbcl :ccl)))
 
 (defun %drain-octets (stream)
   "Read STREAM to EOF, close it. → the octets, or the error that stopped the read."
@@ -626,11 +627,8 @@ through a temp file (pushed on the TEMPS cell) so nothing is decoded."
 (defun %start-drain (stream)
   "A thread draining STREAM (%DRAIN-OCTETS), or NIL when STREAM is NIL."
   (when stream
-    #+sb-thread
-    (sb-thread:make-thread #'%drain-octets :name "process-backend-uiop drain"
-                                           :arguments (list stream))
-    #-sb-thread
-    (error "pipe capture needs threads")))
+    (stack-concurrency:make-thread (lambda () (%drain-octets stream))
+                                   :name "process-backend-uiop drain")))
 
 (defun %make-deadline (timeout)
   "A deadline cell for TIMEOUT seconds from now, or NIL for no timeout. Shared
@@ -656,8 +654,7 @@ by every wait of one call; CONTINUE moves it."
         nil))))
 
 (defun %drain-done-p (thread)
-  #+sb-thread (not (sb-thread:thread-alive-p thread))
-  #-sb-thread (declare (ignore thread)) #-sb-thread t)
+  (not (stack-concurrency:thread-alive-p thread)))
 
 (defun %join-drain (thread handle deadline command)
   "THREAD's octets (empty for NIL). Waits for EOF: every writer of the pipe (the
@@ -666,19 +663,20 @@ is shared with the child wait; on expiry PROCESS-TIMEOUT-ERROR + CONTINUE."
   (if (null thread)
       (%empty-octets)
       (let ((result
-              #+sb-thread
-              (if (null deadline)
-                  (sb-thread:join-thread thread :default nil)
-                  (loop
-                    (let ((pause 0.001))
-                      (loop until (or (%drain-done-p thread)
-                                      (%deadline-passed-p deadline))
-                            do (sleep pause)
-                               (setf pause (min 0.05 (* pause 2))))
-                      (when (%drain-done-p thread)
-                        (return (sb-thread:join-thread thread :default nil)))
-                      (%signal-timeout handle deadline "the output"))))
-              #-sb-thread nil))
+              (handler-case
+                  (if (null deadline)
+                      (stack-concurrency:join-thread thread)
+                      (loop
+                        (let ((pause 0.001))
+                          (loop until (or (%drain-done-p thread)
+                                          (%deadline-passed-p deadline))
+                                do (sleep pause)
+                                   (setf pause (min 0.05 (* pause 2))))
+                          (when (%drain-done-p thread)
+                            (return (stack-concurrency:join-thread thread)))
+                          (%signal-timeout handle deadline "the output"))))
+                (stack-concurrency:thread-failed (c)
+                  (%wrap command "cannot read output" c)))))
         (typecase result
           (octets result)
           (condition (%wrap command "cannot read output" result))
@@ -695,8 +693,7 @@ that thread's next serve-event (a stdin read) fails with a bad descriptor."
   (flet ((reap ()
            (or (handle-exit-code% handle)
                (setf (handle-exit-code% handle) (uiop:wait-process (handle-info handle))))))
-    #+sbcl (sb-thread:with-mutex ((handle-reap-lock handle)) (reap))
-    #-sbcl (reap)))
+    (stack-concurrency:with-lock ((handle-reap-lock handle)) (reap))))
 
 (defun %wait-until (handle deadline)
   "Poll HANDLE until DEADLINE (%MAKE-DEADLINE). → exit code, or NIL when still running."
