@@ -7,7 +7,10 @@ UIOP backend for [`process-protocol`](https://github.com/egao1980/process-protoc
 (stack-process:run '("uname" "-s"))
 ```
 
-## How it maps the protocol (0.3.0)
+## How it maps the protocol
+
+- **Missing programs.** On Unix, CCL and ECL can report a failed launch as a child exit. For direct commands, `run` and `launch` check for a missing file before starting the child and signal `process-error`. Relative paths use the child's working directory. This check preserves real exit codes, including 1 and 71. It cannot detect a file removed after the check.
+- **Closing stdin.** When UIOP supplies one two-way stream for both pipes, the handle exposes the two sides separately. Closing `(stack-process:stdin handle)` delivers EOF to the child while `(stack-process:stdout handle)` remains readable.
 
 - **`run`** feeds stdin from a temp file and captures stdout / stderr as bytes: output is exact (`:octets`, default) or decoded only when `:output :string` asks. Input strings are encoded with `:external-format` (`:utf-8`); octet input is written as is. With threads (SBCL `:sb-thread`) stdout and stderr are **pipes**, each drained by its own thread, so the child never sees a regular file it did not open (a sandboxed child may be denied `fstat` on one: macOS Seatbelt, where `cat` then fails — [compute-backend-seatbelt#2](https://github.com/egao1980/compute-backend-seatbelt/issues/2)). `run` returns once the child exited **and** both pipes reached EOF, so a background descendant that keeps stdout open keeps `run` waiting (as `$(…)` in a shell); `:timeout` is one deadline for the child and both pipes (`process-timeout-error`, `continue` moves it `:timeout` from now; leaving kills the child, its tree with `:process-group t`). Without threads: temp files, read back after the child exits.
 - **`:env`** is merged into the inherited environment (`sb-ext:posix-environ` on SBCL, then `:environment`). `:env-mode :replace` passes `:env` alone. Program lookup uses the parent's `PATH`. Other Unix Lisps get the same semantics through `/usr/bin/env [-i] [-u NAME] NAME=VALUE … cmd`; on Windows non-SBCL Lisps `:env` signals `process-error`.

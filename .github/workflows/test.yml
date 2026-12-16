@@ -10,3 +10,15 @@ on:
 jobs:
   test:
     uses: egao1980/cl-repository/.github/workflows/test-system.yml@main
+
+  test-impl:
+    strategy:
+      fail-fast: false
+      matrix:
+        lisp: [ecl, ccl-bin]
+    uses: egao1980/cl-repository/.github/workflows/test-system-impl.yml@main
+    permissions:
+      contents: read
+      packages: read
+    with:
+      lisp: ${{ matrix.lisp }}
