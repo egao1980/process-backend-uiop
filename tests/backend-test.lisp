@@ -140,8 +140,25 @@ under bash."
       (ok (equalp (octets) err)))))
 
 (deftest run-missing-program
-  (ok (signals (process-protocol:run '("no-such-program-process-backend-uiop"))
-               'process-protocol:process-error)))
+  (let ((missing '("no-such-program-process-backend-uiop")))
+    (ok (signals (process-protocol:run missing) 'process-protocol:process-error))
+    (ok (signals (process-protocol:launch missing) 'process-protocol:process-error))
+    (unless (windows-p)
+      (ok (signals (process-protocol:run missing :env '("FOO=1"))
+                   'process-protocol:process-error))
+      (ok (signals (process-protocol:launch '("./no-such-program-process-backend-uiop")
+                                            :directory (uiop:temporary-directory))
+                   'process-protocol:process-error)))))
+
+(deftest nonzero-exit-is-not-a-launch-failure
+  (with-programs ("sh")
+    ;; Missing executables can yield 1 on ECL and 71 on CCL. Both are also
+    ;; perfectly good exit codes, as is the shell's command-not-found code.
+    (dolist (status '(1 71 127))
+      (ok (eql status (process-protocol:run (list "sh" "-c" (format nil "exit ~d" status))))))
+    (unless (windows-p)
+      (ok (eql 71 (process-protocol:run "exit 71" :shell t)))
+      (ok (eql 1 (process-protocol:run '("./sh" "-c" "exit 1") :directory #P"/bin/"))))))
 
 ;;; Environment (#9)
 
@@ -219,10 +236,13 @@ under bash."
              (finish-output in)
              (ok (eql 7 (read-byte out)))
              (close in)
-             (ok (eq :eof (read-byte out nil :eof)))
-             (ok (zerop (process-protocol:wait h))))
+             ;; Bound the wait for EOF before attempting the final read.
+             (let ((status (process-protocol:wait h :timeout 5)))
+               (ok (zerop status)))
+             (ok (eq :eof (read-byte out nil :eof))))
         (when (process-protocol:alive-p h)
-          (process-protocol:kill h :force t))))))
+          (process-protocol:kill h :force t)
+          (process-protocol:wait h :timeout 5))))))
 
 ;;; Timeout (#10)
 
