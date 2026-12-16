@@ -31,18 +31,12 @@ under bash."
   (babel:octets-to-string octets :encoding :utf-8))
 
 (defun call-with-parent-env (name value thunk)
-  (let ((old (uiop:getenv name)))
-    ;; The backend reads the environ the child inherits; it must see the change.
-    (if (handler-case (progn (setf (uiop:getenv name) value)
-                             (let ((environ (process-backend-uiop::%inherited-environment)))
-                               (and (listp environ)
-                                    (member (concatenate 'string name "=" value) environ
-                                            :test #'string=))))
-          (error () nil))
-        (unwind-protect (funcall thunk)
-          ;; UIOP 3.3.1 cannot unset on SBCL (setenv NIL): leave it empty.
-          (setf (uiop:getenv name) (or old "")))
-        (skip "cannot set a variable in this process's environment"))))
+  (let ((old (process-protocol:environment-variable name)))
+    (handler-case (setf (process-protocol:environment-variable name) value)
+      (process-protocol:environment-unsupported-error ()
+        (return-from call-with-parent-env (skip "cannot set a variable in this process"))))
+    (unwind-protect (funcall thunk)
+      (setf (process-protocol:environment-variable name) old))))
 
 (defmacro with-parent-env ((name value) &body body)
   "Run BODY with NAME=VALUE in this process's environment (skip if impossible)."
@@ -274,7 +268,7 @@ under bash."
 
 (deftest run-timeout-spans-pipe-joins
   (with-programs ("sh" "sleep" "printf")
-    (if (not (process-backend-uiop::%pipe-capture-p))
+    (if (not (member :sb-thread *features*))
         (skip "pipe capture needs threads")
         (let ((start (get-internal-real-time)))
           (ok (signals (process-protocol:run (list "sh" "-c" *staged-script*)
@@ -287,7 +281,7 @@ under bash."
 
 (deftest run-timeout-continue-extends-deadline
   (with-programs ("sh" "sleep" "printf")
-    (if (not (process-backend-uiop::%pipe-capture-p))
+    (if (not (member :sb-thread *features*))
         (skip "pipe capture needs threads")
         (let ((count 0))
           (multiple-value-bind (code out)
@@ -313,27 +307,32 @@ under bash."
 
 ;;; env(1) fallback for implementations without environ access (Unix)
 
-(deftest env-wrapper-argv
-  (ok (equal '("/usr/bin/env" "-u" "GONE" "A=1")
-             (process-backend-uiop::%env-wrapper '(("A" . "1") ("GONE" . nil)) :merge)))
-  (ok (equal '("/usr/bin/env" "-i" "A=2")
-             (process-backend-uiop::%env-wrapper '("A=1" ("A" . "2")) :replace))))
+(deftest env-replace-last-value-wins
+  (if (windows-p)
+      (skip "Unix environment")
+      (multiple-value-bind (code out)
+          (process-protocol:run '("/bin/sh" "-c" "printf %s \"$A\"")
+                                :env '("A=1" ("A" . "two = 2")) :env-mode :replace
+                                :output :string)
+        (ok (eql 0 code))
+        (ok (equal "two = 2" out)))))
 
-(deftest env-wrapper-runs
-  (if (or (windows-p) (not (uiop:file-exists-p "/usr/bin/env")))
-      (skip "env(1) fallback is Unix-only")
+(deftest env-unset-is-distinct-from-empty
+  (if (windows-p)
+      (skip "Unix environment")
       (with-parent-env (*probe* "inherited")
-        (flet ((via-wrapper (env mode)
+        (flet ((child (env mode)
                  (multiple-value-bind (code out)
                      (process-protocol:run
-                      (append (process-backend-uiop::%env-wrapper env mode)
-                              (list "sh" "-c" (format nil "printf '%s|%s' \"$FOO\" \"$~a\"" *probe*)))
-                      :output :string)
-                   (assert (zerop code))
+                      (list "/bin/sh" "-c"
+                            (format nil "printf '%s|%s' \"$FOO\" \"${~a-missing}\"" *probe*))
+                      :env env :env-mode mode :output :string)
+                   (ok (eql 0 code))
                    out)))
-          (ok (equal "1|inherited" (via-wrapper '(("FOO" . "1")) :merge)))
-          (ok (equal "1|" (via-wrapper (list '("FOO" . "1") (cons *probe* nil)) :merge)))
-          (ok (equal "1|" (via-wrapper '(("FOO" . "1") ("PATH" . "/usr/bin:/bin")) :replace)))))))
+          (ok (equal "1|inherited" (child '("FOO=1") :merge)))
+          (ok (equal "1|" (child (list "FOO=1" (cons *probe* "")) :merge)))
+          (ok (equal "1|missing" (child (list "FOO=1" (cons *probe* nil)) :merge)))
+          (ok (equal "1|missing" (child '("FOO=1") :replace)))))))
 
 ;;; Pipe capture (egao1980/compute-backend-seatbelt#2)
 
@@ -342,7 +341,7 @@ under bash."
   ;; With threads, RUN's stdout and stderr are pipes, not temp files: a
   ;; sandboxed child may not stat a regular file it did not open.
   (with-programs ("sh" "test")
-    (if (process-backend-uiop::%pipe-capture-p)
+    (if (member :sb-thread *features*)
         (multiple-value-bind (code out err)
             (process-protocol:run '("sh" "-c" "test -p /dev/stdout && echo out-pipe; test -p /dev/stderr && echo err-pipe >&2")
                                   :output :string :error-output :string)
@@ -365,19 +364,26 @@ under bash."
 ;;; Windows: cmd.exe gets its command line verbatim (#17)
 
 (deftest windows-cmd-command-line
-  (let ((f #'process-backend-uiop::%windows-cmd-command))
-    (ok (equal '("cmd.exe" . "/d /s /c \"echo ran> \"C:\\x y\\ran.txt\"\"")
-               (funcall f '("cmd.exe" "/d" "/s" "/c" "echo ran> \"C:\\x y\\ran.txt\"")))
-        "the arguments after /c, verbatim, in one pair of quotes")
-    (ok (equal '("C:\\Windows\\system32\\CMD.EXE" . "/C \"dir /b\"")
-               (funcall f '("C:\\Windows\\system32\\CMD.EXE" "/C" "dir" "/b")))
-        "a path, any case; several arguments are space-joined")
-    (ok (equal '("cmd" . "/k \"\"") (funcall f '("cmd" "/k"))))
-    (ok (equal '("cmd.exe" "/d") (funcall f '("cmd.exe" "/d"))) "no /c: unchanged")
-    (ok (equal '("sh" "-c" "echo \"x\"") (funcall f '("sh" "-c" "echo \"x\"")))
-        "other programs: unchanged")
-    (ok (equal '("C:\\a b\\cmd.exe" "/c" "x") (funcall f '("C:\\a b\\cmd.exe" "/c" "x")))
-        "a program with a space: unchanged")))
+  (if (not (windows-p))
+      (skip "Windows only")
+      (flet ((child (argv &optional input)
+               (multiple-value-bind (code out)
+                   (process-protocol:run argv :input input :output :string :timeout 10)
+                 (ok (eql 0 code) out)
+                 (string-trim '(#\Return #\Newline) out))))
+        (ok (equal "\"quoted & kept\""
+                   (child '("cmd.exe" "/d" "/s" "/c" "echo" "\"quoted & kept\""))))
+        (ok (equal "two words"
+                   (child (list (or (uiop:getenv "COMSPEC") "CMD.EXE")
+                                "/d" "/C" "echo" "two" "words"))))
+        (ok (search "kept open" (child '("cmd" "/d" "/k" "echo" "kept" "open")
+                                       (format nil "exit 0~c~%" #\Return))))
+        (ok (search "from stdin" (child '("cmd.exe" "/d" "/q")
+                                        (format nil "@echo from stdin~c~%exit 0~c~%"
+                                                #\Return #\Return))))
+        (with-programs ("sh")
+          (ok (equal "/c|two words"
+                     (child '("sh" "-c" "printf '%s|%s' \"$1\" \"$2\"" "sh" "/c" "two words"))))))))
 
 (deftest windows-cmd-quoted-redirect
   (if (not (windows-p))
