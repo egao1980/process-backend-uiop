@@ -20,8 +20,7 @@
 (defun %asdf-load-form ()
   "A form that loads ASDF in a --no-sysinit image."
   #+sbcl
-  (let* ((home-fn (find-symbol "SBCL-HOMEDIR-PATHNAME" "SB-INT"))
-         (home (and home-fn (ignore-errors (funcall home-fn))))
+  (let* ((home (uiop:pathname-directory-pathname sb-ext:*core-pathname*))
          (fasl (and home (probe-file (merge-pathnames "contrib/asdf.fasl" home)))))
     (if fasl
         (format nil "(load ~s)" (uiop:native-namestring fasl))
