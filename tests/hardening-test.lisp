@@ -56,17 +56,39 @@
 (defun getpid* ()
   #+sbcl (sb-unix:unix-getpid) #-sbcl nil)
 
+(defun pipe-fds* ()
+  (when (probe-file "/proc/self/fd/")
+    (uiop:run-program (list "sh" "-c" "ls -l /proc/$PPID/fd | grep pipe | sed 's/.* \\([0-9]*\\) -> /\\1 /' | tr '\\n' ' '")
+                      :output :string :ignore-error-status t)))
+
 (deftest output-limit-cuts-stdout
   (with-programs ("sh" "head")
+    (when (probe-file "/proc/self/fd/")
+      (format t "~&DIAG before ~a~%" (pipe-fds*))
+      (process-protocol:run '("sh" "-c" "echo hi") :output :string)
+      (format t "~&DIAG after plain run ~a~%" (pipe-fds*))
+      (process-protocol:run '("sh" "-c" "echo hi") :output :string :output-limit 100)
+      (format t "~&DIAG after limited run ~a~%" (pipe-fds*))
+      (process-protocol:run '("cat") :input "x" :output :string)
+      (format t "~&DIAG after fed run ~a~%" (pipe-fds*)))
     (multiple-value-bind (code out err truncated)
         (handler-bind ((process-protocol:process-timeout-error
                          (lambda (c)
                            (declare (ignore c))
                            (when (probe-file "/proc/self/fd/")
-                             (format t "~&DIAG self ~a threads ~s~%~a~%" (getpid*)
-                                     #+sbcl (sb-thread:list-all-threads) #-sbcl nil
+                             #+sbcl
+                             (dolist (th (sb-thread:list-all-threads))
+                               (unless (eq th sb-thread:*current-thread*)
+                                 (ignore-errors
+                                   (sb-thread:interrupt-thread
+                                    th (let ((o *standard-output*))
+                                         (lambda ()
+                                           (format o "~&DIAG bt ~a~%" (sb-thread:thread-name sb-thread:*current-thread*))
+                                           (sb-debug:print-backtrace :count 25 :stream o)))))))
+                             (sleep 1)
+                             (format t "~&DIAG fds ~a~%~a~%" (pipe-fds*)
                                      (uiop:run-program
-                                      (list "sh" "-c" "for p in $(pgrep -f 'head -c 10000000'); do echo == $p; grep -E 'State|Sig' /proc/$p/status; cat /proc/$p/wchan; echo; ls -l /proc/$p/fd; cat /proc/$p/stack 2>/dev/null; done; ls -l /proc/$PPID/fd | grep -c pipe")
+                                      (list "sh" "-c" "for p in $(pgrep -f 'head -c 10000000'); do echo == $p; ls -l /proc/$p/fd; done")
                                       :output :string :ignore-error-status t))))))
           (process-protocol:run '("sh" "-c" "head -c 10000000 /dev/zero")
                                 :output-limit (* 1024 1024) :timeout 20))
