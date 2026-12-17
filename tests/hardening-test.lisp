@@ -63,9 +63,10 @@
                          (lambda (c)
                            (declare (ignore c))
                            (when (probe-file "/proc/self/fd/")
-                             (format t "~&DIAG self ~a~%~a~%" (getpid*)
+                             (format t "~&DIAG self ~a threads ~s~%~a~%" (getpid*)
+                                     #+sbcl (sb-thread:list-all-threads) #-sbcl nil
                                      (uiop:run-program
-                                      (list "sh" "-c" "for p in /proc/[0-9]*; do c=$(tr '\\0' ' ' < $p/cmdline 2>/dev/null); f=$(ls -l $p/fd 2>/dev/null | grep pipe | sed 's/.* -> //' | tr '\\n' ' '); [ -n \"$f\" ] && echo \"$p [$c] $f\"; done")
+                                      (list "sh" "-c" "for p in $(pgrep -f 'head -c 10000000'); do echo == $p; grep -E 'State|Sig' /proc/$p/status; cat /proc/$p/wchan; echo; ls -l /proc/$p/fd; cat /proc/$p/stack 2>/dev/null; done; ls -l /proc/$PPID/fd | grep -c pipe")
                                       :output :string :ignore-error-status t))))))
           (process-protocol:run '("sh" "-c" "head -c 10000000 /dev/zero")
                                 :output-limit (* 1024 1024) :timeout 20))
