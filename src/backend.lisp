@@ -941,25 +941,41 @@ an empty group's id may be reused, so a later tree kill must not signal it (#40)
                  (setf (handle-exit-code% handle) code)))))
     (stack-concurrency:with-lock ((handle-reap-lock handle)) (reap))))
 
-(defun %wait-until (handle deadline)
-  "Poll HANDLE until DEADLINE (%MAKE-DEADLINE). → exit code, or NIL when still running."
+(defun %files-over-limit (files limit)
+  "A function: true once one of FILES (NIL entries skipped) holds more than LIMIT
+octets. File capture has no pipe to close at the limit (compute-protocol#15)."
+  (lambda ()
+    (some (lambda (file)
+            (and file
+                 (let ((size (ignore-errors
+                               (with-open-file (s file :element-type '(unsigned-byte 8))
+                                 (file-length s)))))
+                   (and size (> size limit)))))
+          files)))
+
+(defun %wait-until (handle deadline &optional over-limit)
+  "Poll HANDLE until DEADLINE (%MAKE-DEADLINE; NIL: none). → exit code, or NIL when
+still running. OVER-LIMIT (NIL or a function): when it returns true the child
+(its tree with :PROCESS-GROUP T) is killed, as a closed pipe would stop it."
   (let ((info (handle-info handle))
         (pause 0.001))
     (loop
       (unless (uiop:process-alive-p info)
         (return (%reap handle)))
-      (when (%deadline-passed-p deadline)
+      (when (and over-limit (funcall over-limit))
+        (return (%kill-and-reap handle)))
+      (when (and deadline (%deadline-passed-p deadline))
         (return nil))
       (sleep pause)
       (setf pause (min 0.05 (* pause 2))))))
 
-(defun %wait (handle deadline)
+(defun %wait (handle deadline &optional over-limit)
   "Exit code of HANDLE. With DEADLINE (%MAKE-DEADLINE), PROCESS-TIMEOUT-ERROR +
-CONTINUE each time it passes."
-  (if (null deadline)
+CONTINUE each time it passes. OVER-LIMIT: see %WAIT-UNTIL."
+  (if (and (null deadline) (null over-limit))
       (%reap handle)
       (loop
-        (let ((code (%wait-until handle deadline)))
+        (let ((code (%wait-until handle deadline over-limit)))
           (when code (return code))
           (%signal-timeout handle deadline "the process")))))
 
@@ -1077,7 +1093,9 @@ failed with EFAULT, with a warning each time."
              (setf handle (%make-handle command info process-group))
              ;; One deadline for the child and both pipes (#19).
              (let* ((deadline (%make-deadline timeout))
-                    (code (%wait handle deadline)))
+                    (code (%wait handle deadline
+                                 (when (and output-limit (not pipes))
+                                   (%files-over-limit (list out-file err-file) output-limit)))))
                (if pipes
                    (multiple-value-bind (out out-cut)
                        (%join-drain out-drain handle deadline command)

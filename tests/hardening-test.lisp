@@ -103,7 +103,8 @@
         (process-protocol:run '("yes") :output-limit 4096 :timeout 30)
       (declare (ignore code err))
       (ok (= 4096 (length out)))
-      (ok (equal '(:output) truncated) "yes stops at the cap (SIGPIPE), the timeout is not needed"))))
+      (ok (equal '(:output) truncated)
+          "yes stops at the cap (SIGPIPE; file capture: killed), the timeout is not needed"))))
 
 (deftest output-limit-under-cap-not-truncated
   (with-programs ("echo")
