@@ -53,11 +53,22 @@
 (deftest output-limit-supported
   (ok (process-protocol:supports-p :output-limit)))
 
+(defun getpid* ()
+  #+sbcl (sb-unix:unix-getpid) #-sbcl nil)
+
 (deftest output-limit-cuts-stdout
   (with-programs ("sh" "head")
     (multiple-value-bind (code out err truncated)
-        (process-protocol:run '("sh" "-c" "head -c 10000000 /dev/zero")
-                              :output-limit (* 1024 1024) :timeout 60)
+        (handler-bind ((process-protocol:process-timeout-error
+                         (lambda (c)
+                           (declare (ignore c))
+                           (when (probe-file "/proc/self/fd/")
+                             (format t "~&DIAG self ~a~%~a~%" (getpid*)
+                                     (uiop:run-program
+                                      (list "sh" "-c" "for p in /proc/[0-9]*; do c=$(tr '\\0' ' ' < $p/cmdline 2>/dev/null); f=$(ls -l $p/fd 2>/dev/null | grep pipe | sed 's/.* -> //' | tr '\\n' ' '); [ -n \"$f\" ] && echo \"$p [$c] $f\"; done")
+                                      :output :string :ignore-error-status t))))))
+          (process-protocol:run '("sh" "-c" "head -c 10000000 /dev/zero")
+                                :output-limit (* 1024 1024) :timeout 20))
       (declare (ignore code err))
       (ok (= (* 1024 1024) (length out)) "1 MiB of 10 MB kept")
       (ok (equal '(:output) truncated) "the cut is reported"))))
