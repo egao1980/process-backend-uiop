@@ -22,21 +22,15 @@
  (:system "encoding-protocol" :version "0.13.0" :index-digest
   "sha256:6f60ce527d217784de5ea41c4d0caf445293eb3257d11d16060fe035943a171a"
   :registry "https://ghcr.io")
- (:system "global-vars" :version "1.0.0" :index-digest
-  "sha256:2ee2b7ba9d2cc298cb8d4556822c7aded9437e3ce080e1162f9da5c3a5ac0fd7"
-  :registry "https://ghcr.io")
- (:system "process-protocol" :version "0.10.0" :index-digest
-  "sha256:fb372be816c458b517c5ccddc45bf79bc5f45cdb5d9be1891de6981bae8d533c"
+ (:system "process-protocol" :version "0.10.1" :index-digest
+  "sha256:f6d5e73815965b96417282bbee40fec688171cf6134aa94d686dddb9c69cbb00"
   :registry "https://ghcr.io" :source-digest
-  "sha256:b1d35329993dbdf4ffe94ab2a8bd75698027fbe11a57954c0ab057a2a068b420")
+  "sha256:d4852ea05a9f496cac7dd21c11b1ab2741fc9100ea2e4f98353863919a8ac807")
  (:system "rove" :version "0.13.3" :index-digest
   "sha256:0091f1a087230a6e0b7f916c4a6305b4d601ed5ac44029f2b92a3eaed7a5b51e"
   :registry "https://ghcr.io")
  (:system "trivial-features" :version "1.0.1" :index-digest
   "sha256:15c8878cf6a4bc3ec0caee8cd71928e27d2142c53850034c8195a0006e08f920"
-  :registry "https://ghcr.io")
- (:system "trivial-garbage" :version "0.21.1" :index-digest
-  "sha256:510d36d24ca21900e28326fb2d049e8d4efb298b9a3aa6f5d10b21ffd41ebcdc"
   :registry "https://ghcr.io")
  (:system "trivial-gray-streams" :version "2.1" :index-digest
   "sha256:3e24b9712a66f2325b95c553d2da0e975a3646751bb061076e1b3248e22a3534"
@@ -44,4 +38,4 @@
 ;;; the project files this lock was resolved from
 (:inputs
  (("process-backend-uiop.asd"
-   "sha256:f79e102f03a75ef7ddfda80fb4ee3fb2face1d8b458329700f34bfd957e308d9")))
+   "sha256:7107e7c61b9ad53f714e9fb78e0c254b0285a8baf3a0ed9221c1d60d13b49e07")))

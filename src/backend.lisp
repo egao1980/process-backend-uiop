@@ -688,24 +688,85 @@ temp file (pushed on the TEMPS cell) so nothing is decoded; anything else as is.
         (%write-octets octets p))
       octets))
 
-(defun %start-feed (stream octets)
-  "A thread writing OCTETS to STREAM (the child's stdin pipe), then closing it.
-A child that stops reading (EPIPE) or exits ends the thread too."
-  (stack-concurrency:make-thread
-   (lambda ()
-     (unwind-protect
-          (handler-case (write-sequence octets stream)
-            (error () nil))
-       (ignore-errors (close stream))))
-   :name "process-backend-uiop feed"))
+#+(and sbcl (not (or win32 windows)))
+(progn
+  (sb-alien:define-alien-type nil
+      (sb-alien:struct %pollfd
+                       (fd sb-alien:int)
+                       (events sb-alien:short)
+                       (revents sb-alien:short)))
 
-(defun %stop-feed (thread stream)
-  "End the stdin feed THREAD (NIL: nothing). A feed still blocked (a descendant
-holds stdin open and does not read) has its pipe closed under it."
-  (when thread
-    (when (stack-concurrency:thread-alive-p thread)
-      (ignore-errors (close stream :abort t)))
-    (ignore-errors (stack-concurrency:join-thread thread :timeout 5))))
+  (defconstant +pollout+ 4)
+  (defconstant +poll-closed+ (logior 8 16 32)
+    "POLLERR | POLLHUP | POLLNVAL (the same on Linux and macOS).")
+  (defconstant +feed-chunk+ 512
+    "PIPE_BUF on macOS (Linux: 4096). After POLLOUT a write this small does not block.")
+
+  (defun %poll-out (fd ms)
+    "poll(2) FD for writing up to MS milliseconds. → revents (0: not yet)."
+    (sb-alien:with-alien ((p (sb-alien:struct %pollfd)))
+      (setf (sb-alien:slot p 'fd) fd
+            (sb-alien:slot p 'events) +pollout+
+            (sb-alien:slot p 'revents) 0)
+      (let ((r (sb-alien:alien-funcall
+                (sb-alien:extern-alien "poll" (function sb-alien:int (* (sb-alien:struct %pollfd))
+                                                        sb-alien:unsigned-long sb-alien:int))
+                (sb-alien:addr p) 1 ms)))
+        (cond ((plusp r) (sb-alien:slot p 'revents))
+              ((zerop r) 0)
+              ((= (sb-alien:get-errno) sb-unix:eintr) 0)
+              (t +poll-closed+)))))
+
+  (defun %feed-fd (fd octets stop)
+    "Write OCTETS to FD (blocking pipe) in chunks that cannot block, polling 100 ms
+at a time, until done, the reader is gone (POLLERR / POLLHUP / EPIPE) or STOP's
+car is true (process-backend-uiop: a feed outlived its run on Linux CI)."
+    (let ((start 0) (end (length octets)))
+      (sb-sys:with-pinned-objects (octets)
+        (loop while (and (< start end) (not (car stop)))
+              do (let ((revents (%poll-out fd 100)))
+                   (cond ((logtest revents +poll-closed+) (return))
+                         ((logtest revents +pollout+)
+                          (multiple-value-bind (n errno)
+                              (sb-unix:unix-write fd (sb-sys:vector-sap octets) start
+                                                  (min +feed-chunk+ (- end start)))
+                            (cond (n (incf start n))
+                                  ((or (eql errno sb-unix:eintr) (eql errno sb-unix:eagain)))
+                                  (t (return))))))))))))
+
+(defun %start-feed (stream octets)
+  "Start writing OCTETS to STREAM (the child's stdin pipe) in a thread that closes
+STREAM when it ends; only that thread closes it. A child that stops reading or
+exits ends the thread. → a feed for %STOP-FEED."
+  (let ((stop (list nil)))
+    (list (stack-concurrency:make-thread
+           (lambda ()
+             (unwind-protect
+                  (handler-case
+                      #+(and sbcl (not (or win32 windows)))
+                    (progn (finish-output stream)
+                      (%feed-fd (sb-sys:fd-stream-fd stream) octets stop))
+                    #-(and sbcl (not (or win32 windows)))
+                    (write-sequence octets stream)
+                    (error () nil))
+               (ignore-errors (close stream :abort t))))
+           :name "process-backend-uiop feed")
+          stop)))
+
+(defun %stop-feed (feed stream)
+  "End FEED (%START-FEED; NIL: nothing) once the child is gone. SBCL on Unix: the
+thread sees the stop flag within 100 ms and closes STREAM itself, so no fd is
+closed under a running write (and reused by another pipe). Elsewhere a feed still
+blocked (a descendant holds stdin open and does not read) has its pipe closed
+under it."
+  (declare (ignorable stream))
+  (when feed
+    (destructuring-bind (thread stop) feed
+      (setf (car stop) t)
+      #-(and sbcl (not (or win32 windows)))
+      (when (stack-concurrency:thread-alive-p thread)
+        (ignore-errors (close stream :abort t)))
+      (ignore-errors (stack-concurrency:join-thread thread :timeout 5)))))
 
 (defun %utf-8-whole (octets)
   "OCTETS without a trailing UTF-8 sequence cut short."

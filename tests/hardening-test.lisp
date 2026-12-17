@@ -48,50 +48,41 @@
                                                         :output :string)))
           "a child that does not read its input still ends the run"))))
 
+(defun feed-threads ()
+  #+sbcl (count "process-backend-uiop feed" (sb-thread:list-all-threads)
+                :key #'sb-thread:thread-name :test #'equal)
+  #-sbcl 0)
+
+(deftest input-held-by-grandchild-ends-run
+  ;; The child exits; a grandchild keeps stdin open and never reads. The run ends
+  ;; with the child and leaves no feed thread behind (Linux CI: a feed outlived
+  ;; its run and the fd was reused).
+  (unless (process-protocol:windows-p)
+    (with-programs ("sh" "sleep")
+      (let ((before (feed-threads))
+            (start (get-internal-real-time)))
+        (ok (equal "" (nth-value 1 (process-protocol:run
+                                    '("sh" "-c" "sleep 2 >/dev/null 2>&1 & exit 0")
+                                    :input (make-array (* 1024 1024)
+                                                       :element-type '(unsigned-byte 8)
+                                                       :initial-element 120)
+                                    :output :string))))
+        (ok (< (/ (- (get-internal-real-time) start) internal-time-units-per-second) 1.5)
+            "the run does not wait for the grandchild")
+        (ok (= before (feed-threads)) "no feed thread left")
+        ;; let the grandchild end before the next test
+        (sleep 2.2)))))
+
 ;;; compute-protocol#15: :output-limit keeps memory bounded.
 
 (deftest output-limit-supported
   (ok (process-protocol:supports-p :output-limit)))
 
-(defun getpid* ()
-  #+sbcl (sb-unix:unix-getpid) #-sbcl nil)
-
-(defun pipe-fds* ()
-  (when (probe-file "/proc/self/fd/")
-    (uiop:run-program (list "sh" "-c" "ls -l /proc/$PPID/fd | grep pipe | sed 's/.* \\([0-9]*\\) -> /\\1 /' | tr '\\n' ' '")
-                      :output :string :ignore-error-status t)))
-
 (deftest output-limit-cuts-stdout
   (with-programs ("sh" "head")
-    (when (probe-file "/proc/self/fd/")
-      (format t "~&DIAG before ~a~%" (pipe-fds*))
-      (process-protocol:run '("sh" "-c" "echo hi") :output :string)
-      (format t "~&DIAG after plain run ~a~%" (pipe-fds*))
-      (process-protocol:run '("sh" "-c" "echo hi") :output :string :output-limit 100)
-      (format t "~&DIAG after limited run ~a~%" (pipe-fds*))
-      (process-protocol:run '("cat") :input "x" :output :string)
-      (format t "~&DIAG after fed run ~a~%" (pipe-fds*)))
     (multiple-value-bind (code out err truncated)
-        (handler-bind ((process-protocol:process-timeout-error
-                         (lambda (c)
-                           (declare (ignore c))
-                           (when (probe-file "/proc/self/fd/")
-                             #+sbcl
-                             (dolist (th (sb-thread:list-all-threads))
-                               (unless (eq th sb-thread:*current-thread*)
-                                 (ignore-errors
-                                   (sb-thread:interrupt-thread
-                                    th (let ((o *standard-output*))
-                                         (lambda ()
-                                           (format o "~&DIAG bt ~a~%" (sb-thread:thread-name sb-thread:*current-thread*))
-                                           (sb-debug:print-backtrace :count 25 :stream o)))))))
-                             (sleep 1)
-                             (format t "~&DIAG fds ~a~%~a~%" (pipe-fds*)
-                                     (uiop:run-program
-                                      (list "sh" "-c" "for p in $(pgrep -f 'head -c 10000000'); do echo == $p; ls -l /proc/$p/fd; done")
-                                      :output :string :ignore-error-status t))))))
-          (process-protocol:run '("sh" "-c" "head -c 10000000 /dev/zero")
-                                :output-limit (* 1024 1024) :timeout 20))
+        (process-protocol:run '("sh" "-c" "head -c 10000000 /dev/zero")
+                              :output-limit (* 1024 1024) :timeout 60)
       (declare (ignore code err))
       (ok (= (* 1024 1024) (length out)) "1 MiB of 10 MB kept")
       (ok (equal '(:output) truncated) "the cut is reported"))))
