@@ -19,6 +19,9 @@
    (reap-lock :initform (stack-concurrency:make-lock :name "process reap")
               :reader handle-reap-lock
               :documentation "Held while reaping (%REAP, #24).")
+   (group-alive :initform t :accessor handle-group-alive%
+                :documentation "Unix, :PROCESS-GROUP T: NIL once the group had no member
+left when the child was reaped. Its id may then belong to another group (#40).")
    (exit-code :initform nil :accessor handle-exit-code%)))
 
 (deftype octets () '(vector (unsigned-byte 8)))
@@ -98,18 +101,97 @@ a quote is left unchanged too: CreateProcess would get it unquoted.)"
                       (subseq args (1+ switch))))
         command)))
 
+;;; Batch files (#40): CreateProcess runs a .bat / .cmd through cmd.exe, which
+;;; parses the line by its own rules, so C-runtime quoting lets " & calc run a
+;;; second command ("BatBadBut", Rust CVE-2024-24576). As Rust std does: run
+;;;   cmd.exe /e:ON /v:OFF /d /c ""<script>" "<arg>" …"
+;;; with every argument quoted, " doubled, % as %%cd:~,% (expands to nothing
+;;; before the %), and refuse what cannot be passed (NUL, CR, LF).
+
+(defun %batch-program-p (program)
+  "PROGRAM (a string) names a batch file: ends in .bat or .cmd, any case,
+ignoring trailing dots and spaces (Windows drops them)."
+  (let* ((name (string-right-trim ". " program))
+         (n (length name)))
+    (and (>= n 4)
+         (let ((ext (subseq name (- n 4))))
+           (or (string-equal ext ".bat") (string-equal ext ".cmd"))))))
+
+(defun %batch-refuse (command index reason)
+  (error 'process-protocol:process-error
+         :command command
+         :message (format nil "cannot pass ~:[argument ~d~;the batch file name~*~] to a batch file safely: ~a"
+                          (zerop index) index reason)))
+
+(defun %batch-quote (arg)
+  "ARG quoted for a cmd.exe batch line (see above)."
+  (with-output-to-string (s)
+    (write-char #\" s)
+    (let ((slashes 0))
+      (loop for c across arg
+            do (case c
+                 (#\\ (incf slashes) (write-char c s))
+                 (#\" (loop repeat slashes do (write-char #\\ s))
+                  (write-string "\"\"" s)
+                  (setf slashes 0))
+                 (#\% (write-string "%%cd:~,%" s)
+                  (setf slashes 0))
+                 (t (write-char c s)
+                    (setf slashes 0))))
+      (loop repeat slashes do (write-char #\\ s)))
+    (write-char #\" s)))
+
+(defun %cmd-exe ()
+  (concatenate 'string
+               (or (process-protocol:environment-variable "SystemRoot") "C:\\Windows")
+               "\\System32\\cmd.exe"))
+
+(defun %windows-batch-command (command)
+  "COMMAND (a list argv whose program is a batch file) as (CMD.EXE . LINE) for
+UIOP, or PROCESS-ERROR when an argument cannot be passed safely."
+  (loop for arg in command
+        for i from 0
+        do (unless (stringp arg)
+             (%batch-refuse command i "not a string"))
+           (when (find-if (lambda (c) (member c '(#\Nul #\Return #\Newline))) arg)
+             (%batch-refuse command i "it holds NUL, CR or LF")))
+  (when (find #\" (first command))
+    (%batch-refuse command 0 "it holds a double quote"))
+  (cons (%cmd-exe)
+        (format nil "/e:ON /v:OFF /d /c \"~{~a~^ ~}\""
+                (mapcar #'%batch-quote command))))
+
+(defun %plain-batch-argument-p (arg)
+  "True when ARG holds nothing cmd.exe treats specially (for Lisps that cannot
+pass a verbatim command line)."
+  (every (lambda (c) (or (alphanumericp c) (find c "-_./:\\=,+@"))) arg))
+
 (defun %normalize-command (command shell)
   (cond
     (shell
      (etypecase command
        (string command)
-       (list (format nil "~{~a~^ ~}" command))))
+       ;; #39: joining would let shell syntax inside an element run.
+       (list (error 'process-protocol:process-error
+                    :command command
+                    :message ":shell t needs a string command; pass a list without :shell"))))
     (t
      (etypecase command
-       (list (if (and (process-protocol:windows-p)
-                      #+(or sbcl ecl clasp) t #-(or sbcl ecl clasp) nil)
-                 (%windows-cmd-command command)
-                 command))
+       (list
+        (cond
+          ((not (process-protocol:windows-p)) command)
+          ((and (stringp (first command)) (%batch-program-p (first command)))
+           #+(or sbcl ecl clasp) (%windows-batch-command command)
+           #-(or sbcl ecl clasp)
+           (if (every (lambda (a) (and (stringp a) (%plain-batch-argument-p a))) (rest command))
+               command
+               (error 'process-protocol:process-error
+                      :command command
+                      :message (format nil "batch file arguments with cmd.exe syntax are not supported on ~a"
+                                       (lisp-implementation-type)))))
+          (#+(or sbcl ecl clasp) t #-(or sbcl ecl clasp) nil
+           (%windows-cmd-command command))
+          (t command)))
        (string
         (error 'process-protocol:process-error
                :command command
@@ -517,11 +599,17 @@ Elsewhere: just THUNK."
 (defun %kill-child (handle force)
   (uiop:terminate-process (handle-info handle) :urgent force))
 
+(defun %kill-live-child (handle force)
+  "Kill HANDLE's direct child unless it was reaped: after the reap its pid may
+belong to another process (#40). Checking reaps a child that has exited."
+  (unless (process-protocol:process-exit-code handle)
+    (%kill-child handle force)))
+
 (defun %kill-tree (handle force)
   "Signal HANDLE's whole tree. HANDLE was launched with :PROCESS-GROUP T."
   (let ((pid (handle-pid handle)))
     (cond
-      ((null pid) (%kill-child handle force))
+      ((null pid) (%kill-live-child handle force))
       ((and (process-protocol:windows-p) (handle-job handle))
        ;; The job outlives the child while any descendant runs.
        #+(and sbcl (or win32 windows)) (%end-job (handle-job handle)))
@@ -532,16 +620,33 @@ Elsewhere: just THUNK."
                            :output nil :error-output nil :ignore-error-status t)))
       (t
        #+(and sbcl (not (or win32 windows)))
-       ;; The group outlives its leader while any member runs.
-       (%killpg pid (if force 9 15))
+       ;; The group outlives its leader while any member runs. Once reaped with
+       ;; no member left, the id is no longer ours (#40).
+       (when (or (null (process-protocol:process-exit-code handle))
+                 (handle-group-alive% handle))
+         (%killpg pid (if force 9 15)))
        #-(and sbcl (not (or win32 windows)))
-       (%kill-child handle force)))))
+       (%kill-live-child handle force)))))
 
 ;;; Files
 
+(defun %restrict-file (path)
+  "Unix: make PATH readable and writable by its owner only (0600), before anything
+is written to it (process-protocol#29). Elsewhere: nothing (the temp directory
+is the user's own)."
+  (when (uiop:os-unix-p)
+    #+sbcl
+    (sb-alien:alien-funcall
+     (sb-alien:extern-alien "chmod" (function sb-alien:int sb-alien:c-string sb-alien:unsigned-int))
+     (uiop:native-namestring path) #o600)
+    #-sbcl
+    (uiop:run-program (list "chmod" "600" (uiop:native-namestring path))
+                      :ignore-error-status t))
+  path)
+
 (defun %temp-file (prefix)
-  (uiop:with-temporary-file (:pathname p :prefix prefix :keep t)
-    p))
+  (%restrict-file (uiop:with-temporary-file (:pathname p :prefix prefix :keep t)
+                    p)))
 
 (defun %write-octets (octets path)
   (with-open-file (s path :direction :output :element-type '(unsigned-byte 8)
@@ -565,32 +670,89 @@ Elsewhere: just THUNK."
         (coerce out '(simple-array (unsigned-byte 8) (*))))
       (encoding-protocol:encode-to-octets (uiop:slurp-stream-string stream) :encoding encoding)))
 
-(defun %input-file (input encoding temps)
-  "INPUT as a UIOP :INPUT argument. String / octets / stream content goes
-through a temp file (pushed on the TEMPS cell) so nothing is decoded."
-  (flet ((temp (octets)
-           (let ((p (%temp-file "process-in")))
-             (push p (car temps))
-             (%write-octets octets p))))
-    (typecase input
-      (null nil)
-      (string (temp (encoding-protocol:encode-to-octets input :encoding encoding)))
-      (octets (temp input))
-      (stream (temp (%stream-octets input encoding)))
-      (t input))))
+(defun %input-octets (input encoding)
+  "String, octet-vector or stream INPUT as octets; any other INPUT (NIL, a pathname,
+T / :INTERACTIVE) as is."
+  (typecase input
+    (string (encoding-protocol:encode-to-octets input :encoding encoding))
+    (octets input)
+    (stream (%stream-octets input encoding))
+    (t input)))
 
-(defun %decode (octets kind encoding command)
-  "Captured OCTETS as KIND: NIL → empty octets, :OCTETS → OCTETS, :STRING → decoded."
+(defun %input-file (octets temps)
+  "OCTETS (from %INPUT-OCTETS) as a UIOP :INPUT argument: octets go through a 0600
+temp file (pushed on the TEMPS cell) so nothing is decoded; anything else as is."
+  (if (typep octets 'octets)
+      (let ((p (%temp-file "process-in")))
+        (push p (car temps))
+        (%write-octets octets p))
+      octets))
+
+(defun %start-feed (stream octets)
+  "A thread writing OCTETS to STREAM (the child's stdin pipe), then closing it.
+A child that stops reading (EPIPE) or exits ends the thread too."
+  (stack-concurrency:make-thread
+   (lambda ()
+     (unwind-protect
+          (handler-case (write-sequence octets stream)
+            (error () nil))
+       (ignore-errors (close stream))))
+   :name "process-backend-uiop feed"))
+
+(defun %stop-feed (thread stream)
+  "End the stdin feed THREAD (NIL: nothing). A feed still blocked (a descendant
+holds stdin open and does not read) has its pipe closed under it."
+  (when thread
+    (when (stack-concurrency:thread-alive-p thread)
+      (ignore-errors (close stream :abort t)))
+    (ignore-errors (stack-concurrency:join-thread thread :timeout 5))))
+
+(defun %utf-8-whole (octets)
+  "OCTETS without a trailing UTF-8 sequence cut short."
+  (let* ((n (length octets))
+         (lead (loop for i from (1- n) downto (max 0 (- n 4))
+                     unless (= #b10 (ldb (byte 2 6) (aref octets i)))
+                       return i)))
+    (if (null lead)
+        octets
+        (let* ((b (aref octets lead))
+               (want (cond ((< b #x80) 1) ((= (ldb (byte 3 5) b) #b110) 2)
+                           ((= (ldb (byte 4 4) b) #b1110) 3) ((= (ldb (byte 5 3) b) #b11110) 4)
+                           (t 1))))
+          (if (< (- n lead) want) (subseq octets 0 lead) octets)))))
+
+(defun %decode (octets kind encoding command &optional truncated)
+  "Captured OCTETS as KIND: NIL → empty octets, :OCTETS → OCTETS, :STRING → decoded.
+TRUNCATED: OCTETS were cut at the output limit; a UTF-8 character split by the
+cut is dropped."
   (ecase kind
     ((nil) (%empty-octets))
     (:octets octets)
     (:string
-     (handler-case (encoding-protocol:decode-octets octets :encoding encoding)
+     (handler-case (encoding-protocol:decode-octets
+                    (if (and truncated (member encoding '(:utf-8 :utf8)))
+                        (%utf-8-whole octets)
+                        octets)
+                    :encoding encoding)
        (encoding-protocol:encoding-error (c)
          (%wrap command (format nil "cannot decode output as ~a" encoding) c))))))
 
-(defun %capture (path kind encoding command)
-  (%decode (if kind (%read-octets path) (%empty-octets)) kind encoding command))
+(defun %read-octets-limited (path limit)
+  "The first LIMIT octets of PATH (all with LIMIT NIL). → (values octets truncated-p)."
+  (with-open-file (s path :element-type '(unsigned-byte 8))
+    (let* ((size (file-length s))
+           (n (if limit (min size limit) size))
+           (v (make-array n :element-type '(unsigned-byte 8)))
+           (got (read-sequence v s)))
+      (values (if (= got n) v (subseq v 0 got))
+              (and limit (> size limit))))))
+
+(defun %capture (path kind encoding command limit)
+  "PATH's captured output as KIND. → (values decoded truncated-p)."
+  (if kind
+      (multiple-value-bind (octets truncated) (%read-octets-limited path limit)
+        (values (%decode octets kind encoding command truncated) truncated))
+      (values (%empty-octets) nil)))
 
 ;;; Pipe capture
 ;;;
@@ -605,29 +767,38 @@ through a temp file (pushed on the TEMPS cell) so nothing is decoded."
   ;; ECL's bundled UIOP combines them, so keep file capture there.
   (member (stack-concurrency:concurrency-implementation) '(:sbcl :ccl)))
 
-(defun %drain-octets (stream)
-  "Read STREAM to EOF, close it. → the octets, or the error that stopped the read."
+(defun %drain-octets (stream limit)
+  "Read STREAM to EOF, or until LIMIT octets (NIL: no limit), then close it.
+→ (values octets truncated-p), or the error that stopped the read. Closing at the
+limit gives the child SIGPIPE / EPIPE on its next write."
   (handler-case
       (unwind-protect
            (let ((chunks '())
-                 (total 0))
-             (loop (let* ((buf (make-array 65536 :element-type '(unsigned-byte 8)))
-                          (n (read-sequence buf stream)))
-                     (when (zerop n) (return))
-                     (push (if (= n (length buf)) buf (subseq buf 0 n)) chunks)
-                     (incf total n)))
+                 (total 0)
+                 (truncated nil))
+             (loop (let* ((size (if limit (min 65536 (- limit total)) 65536)))
+                     (when (zerop size)
+                       ;; At the cap: one more byte tells a cut from an exact fit.
+                       (setf truncated (and (read-byte stream nil nil) t))
+                       (return))
+                     (let* ((buf (make-array size :element-type '(unsigned-byte 8)))
+                            (n (read-sequence buf stream)))
+                       (when (zerop n) (return))
+                       (push (if (= n (length buf)) buf (subseq buf 0 n)) chunks)
+                       (incf total n))))
              (let ((out (make-array total :element-type '(unsigned-byte 8)))
                    (start 0))
-               (dolist (chunk (nreverse chunks) out)
+               (dolist (chunk (nreverse chunks))
                  (replace out chunk :start1 start)
-                 (incf start (length chunk)))))
-        (ignore-errors (close stream)))
+                 (incf start (length chunk)))
+               (values out truncated)))
+        (ignore-errors (close stream :abort t)))
     (error (c) c)))
 
-(defun %start-drain (stream)
-  "A thread draining STREAM (%DRAIN-OCTETS), or NIL when STREAM is NIL."
+(defun %start-drain (stream limit)
+  "A thread draining STREAM (%DRAIN-OCTETS with LIMIT), or NIL when STREAM is NIL."
   (when stream
-    (stack-concurrency:make-thread (lambda () (%drain-octets stream))
+    (stack-concurrency:make-thread (lambda () (%drain-octets stream limit))
                                    :name "process-backend-uiop drain")))
 
 (defun %make-deadline (timeout)
@@ -657,30 +828,36 @@ by every wait of one call; CONTINUE moves it."
   (not (stack-concurrency:thread-alive-p thread)))
 
 (defun %join-drain (thread handle deadline command)
-  "THREAD's octets (empty for NIL). Waits for EOF: every writer of the pipe (the
-child and any descendant that kept it) has closed it. DEADLINE (%MAKE-DEADLINE)
-is shared with the child wait; on expiry PROCESS-TIMEOUT-ERROR + CONTINUE."
+  "THREAD's octets (empty for NIL) and whether they were cut at the limit. Waits
+for EOF: every writer of the pipe (the child and any descendant that kept it) has
+closed it, or the limit was reached. DEADLINE (%MAKE-DEADLINE) is shared with the
+child wait; on expiry PROCESS-TIMEOUT-ERROR + CONTINUE. → (values octets truncated-p)."
   (if (null thread)
-      (%empty-octets)
+      (values (%empty-octets) nil)
       (let ((result
               (handler-case
-                  (if (null deadline)
-                      (stack-concurrency:join-thread thread)
-                      (loop
-                        (let ((pause 0.001))
-                          (loop until (or (%drain-done-p thread)
-                                          (%deadline-passed-p deadline))
-                                do (sleep pause)
-                                   (setf pause (min 0.05 (* pause 2))))
-                          (when (%drain-done-p thread)
-                            (return (stack-concurrency:join-thread thread)))
-                          (%signal-timeout handle deadline "the output"))))
+                  (multiple-value-list
+                   (if (null deadline)
+                       (stack-concurrency:join-thread thread)
+                       (loop
+                         (let ((pause 0.001))
+                           (loop until (or (%drain-done-p thread)
+                                           (%deadline-passed-p deadline))
+                                 do (sleep pause)
+                                    (setf pause (min 0.05 (* pause 2))))
+                           (when (%drain-done-p thread)
+                             (return (stack-concurrency:join-thread thread)))
+                           (%signal-timeout handle deadline "the output")))))
                 (stack-concurrency:thread-failed (c)
                   (%wrap command "cannot read output" c)))))
-        (typecase result
-          (octets result)
-          (condition (%wrap command "cannot read output" result))
+        (typecase (first result)
+          (octets (values (first result) (second result)))
+          (condition (%wrap command "cannot read output" (first result)))
           (t (%wrap command "cannot read output" "the drain thread did not finish"))))))
+
+(defun %truncated (out-cut err-cut)
+  "BACKEND-RUN's fourth value: the streams cut at the output limit, or NIL."
+  (append (when out-cut (list :output)) (when err-cut (list :error-output))))
 
 ;;; Waiting
 
@@ -689,10 +866,17 @@ is shared with the child wait; on expiry PROCESS-TIMEOUT-ERROR + CONTINUE."
 SBCL (#24): PROCESS-WAIT keeps its wake pipe on the process object but
 registers the pipe's fd handler in the calling thread only; a second thread
 reaping the same process closes the first thread's pipe under its handler, and
-that thread's next serve-event (a stdin read) fails with a bad descriptor."
+that thread's next serve-event (a stdin read) fails with a bad descriptor.
+Unix, :PROCESS-GROUP T: at the reap, note whether the group still has members;
+an empty group's id may be reused, so a later tree kill must not signal it (#40)."
   (flet ((reap ()
            (or (handle-exit-code% handle)
-               (setf (handle-exit-code% handle) (uiop:wait-process (handle-info handle))))))
+               (let ((code (uiop:wait-process (handle-info handle))))
+                 #+(and sbcl (not (or win32 windows)))
+                 (when (and (handle-process-group-p handle) (handle-pid handle))
+                   (setf (handle-group-alive% handle)
+                         (zerop (%killpg (handle-pid handle) 0))))
+                 (setf (handle-exit-code% handle) code)))))
     (stack-concurrency:with-lock ((handle-reap-lock handle)) (reap))))
 
 (defun %wait-until (handle deadline)
@@ -778,9 +962,10 @@ failed with EFAULT, with a warning each time."
     ((backend uiop-process-backend) command
      &key input (output :octets) (error-output :octets error-output-p) (error nil error-p)
        directory env (env-mode :merge) timeout discard-stderr shell
-       (external-format :utf-8) process-group)
+       (external-format :utf-8) process-group output-limit)
   (declare (ignore backend))
   (check-type timeout (or null (real 0)))
+  (check-type output-limit (or null (integer 0)))
   (when process-group (%check-group-request command input))
   (let* ((encoding (%encoding external-format))
          (out-kind (process-protocol:normalize-capture output :output))
@@ -791,52 +976,68 @@ failed with EFAULT, with a warning each time."
          (pipes (%pipe-capture-p))
          (temps (list '()))
          (handle nil)
+         (feed nil)
+         (feed-stream nil)
          (finished nil))
-        (multiple-value-bind (cmd env-keys) (%command-and-env command shell env env-mode directory)
-          (unwind-protect
-               (let* ((in (%input-file input encoding temps))
-                      (out-file (when (and out-kind (not pipes))
-                                  (car (push (%temp-file "process-out") (car temps)))))
-                      (err-file (when (and err-kind (not pipes))
-                                  (car (push (%temp-file "process-err") (car temps)))))
-                      (info (let ((out-spec (if (and pipes out-kind) :stream out-file))
-                                  (err-spec (if (and pipes err-kind) :stream err-file)))
-                              (handler-case
-                                  (with-chdir-retry (directory)
-                                    (with-private-std-handles (in out-spec err-spec)
-                                      (apply #'uiop:launch-program cmd
-                                             :input in
-                                             :output out-spec
-                                             :error-output err-spec
-                                             (append (when pipes
-                                                       (list :element-type '(unsigned-byte 8)))
-                                                     (when directory (list :directory directory))
-                                                     env-keys))))
-                                (error (c) (%wrap command "cannot run program" c)))))
-                      ;; Drain before anything can block: a full pipe stalls the child.
-                      (out-drain (when pipes (%start-drain (uiop:process-info-output info))))
-                      (err-drain (when pipes (%start-drain (uiop:process-info-error-output info)))))
-                     (setf handle (%make-handle command info process-group))
-                     ;; One deadline for the child and both pipes (#19).
-                     (let* ((deadline (%make-deadline timeout))
-                            (code (%wait handle deadline)))
-                           (if pipes
-                               (let ((out (%join-drain out-drain handle deadline command))
-                                     (err (%join-drain err-drain handle deadline command)))
-                                 (setf finished t)
-                                 (values code
-                                         (%decode out out-kind encoding command)
-                                         (%decode err err-kind encoding command)))
-                               (progn
-                                 (setf finished t)
-                                 (values code
-                                         (%capture out-file out-kind encoding command)
-                                         (%capture err-file err-kind encoding command))))))
-            ;; Leaving early (timeout, unwind) kills the child (its tree with
-            ;; :PROCESS-GROUP T), which closes the pipes: the drain threads end.
-            (when (and handle (not finished))
-              (%kill-and-reap handle))
-            (mapc #'uiop:delete-file-if-exists (car temps))))))
+    (multiple-value-bind (cmd env-keys) (%command-and-env command shell env env-mode directory)
+      (unwind-protect
+           (let* ((octets (%input-octets input encoding))
+                  ;; With pipes, octets go to stdin through a pipe: no file
+                  ;; holds them (process-protocol#29).
+                  (fed (and pipes (typep octets 'octets)))
+                  (in (if fed :stream (%input-file octets temps)))
+                  (out-file (when (and out-kind (not pipes))
+                              (car (push (%temp-file "process-out") (car temps)))))
+                  (err-file (when (and err-kind (not pipes))
+                              (car (push (%temp-file "process-err") (car temps)))))
+                  (info (let ((out-spec (if (and pipes out-kind) :stream out-file))
+                              (err-spec (if (and pipes err-kind) :stream err-file)))
+                          (handler-case
+                              (with-chdir-retry (directory)
+                                (with-private-std-handles (in out-spec err-spec)
+                                  (apply #'uiop:launch-program cmd
+                                         :input in
+                                         :output out-spec
+                                         :error-output err-spec
+                                         (append (when pipes
+                                                   (list :element-type '(unsigned-byte 8)))
+                                                 (when directory (list :directory directory))
+                                                 env-keys))))
+                            (error (c) (%wrap command "cannot run program" c)))))
+                  ;; Drain before anything can block: a full pipe stalls the child.
+                  (out-drain (when pipes (%start-drain (uiop:process-info-output info)
+                                                       output-limit)))
+                  (err-drain (when pipes (%start-drain (uiop:process-info-error-output info)
+                                                       output-limit))))
+             (when fed
+               (setf feed-stream (uiop:process-info-input info)
+                     feed (%start-feed feed-stream octets)))
+             (setf handle (%make-handle command info process-group))
+             ;; One deadline for the child and both pipes (#19).
+             (let* ((deadline (%make-deadline timeout))
+                    (code (%wait handle deadline)))
+               (if pipes
+                   (multiple-value-bind (out out-cut)
+                       (%join-drain out-drain handle deadline command)
+                     (multiple-value-bind (err err-cut)
+                         (%join-drain err-drain handle deadline command)
+                       (setf finished t)
+                       (values code
+                               (%decode out out-kind encoding command out-cut)
+                               (%decode err err-kind encoding command err-cut)
+                               (%truncated out-cut err-cut))))
+                   (multiple-value-bind (out out-cut)
+                       (%capture out-file out-kind encoding command output-limit)
+                     (multiple-value-bind (err err-cut)
+                         (%capture err-file err-kind encoding command output-limit)
+                       (setf finished t)
+                       (values code out err (%truncated out-cut err-cut)))))))
+        ;; Leaving early (timeout, unwind) kills the child (its tree with
+        ;; :PROCESS-GROUP T), which closes the pipes: the drain threads end.
+        (when (and handle (not finished))
+          (%kill-and-reap handle))
+        (%stop-feed feed feed-stream)
+        (mapc #'uiop:delete-file-if-exists (car temps))))))
 
 (defmethod process-protocol:backend-launch
     ((backend uiop-process-backend) command
@@ -873,7 +1074,7 @@ failed with EFAULT, with a warning each time."
 
 (defmethod process-protocol:process-kill ((handle uiop-process-handle) &key force tree)
   (cond
-    ((not tree) (%kill-child handle force))
+    ((not tree) (%kill-live-child handle force))
     ((handle-process-group-p handle) (%kill-tree handle force))
     (t
      (restart-case
@@ -882,7 +1083,7 @@ failed with EFAULT, with a warning each time."
                 :message "kill :tree t needs a handle launched with :process-group t")
        (continue ()
          :report "Kill the direct child only."
-         (%kill-child handle force)))))
+         (%kill-live-child handle force)))))
   t)
 
 (defmethod process-protocol:process-pid ((handle uiop-process-handle))
@@ -896,8 +1097,13 @@ failed with EFAULT, with a warning each time."
     ((backend uiop-process-backend) (capability (eql :process-group)))
   (%group-supported-p))
 
+(defmethod process-protocol:backend-supports-p
+    ((backend uiop-process-backend) (capability (eql :output-limit)))
+  t)
+
 (defmethod process-protocol:process-alive-p ((handle uiop-process-handle))
-  (uiop:process-alive-p (handle-info handle)))
+  ;; Reap at once when it exited, so the group check in %REAP sees the moment (#40).
+  (null (process-protocol:process-exit-code handle)))
 
 (defmethod process-protocol:process-stdin ((handle uiop-process-handle))
   ;; ECL can return the same two-way stream for both pipes. Closing

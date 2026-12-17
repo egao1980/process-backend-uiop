@@ -1,9 +1,9 @@
 (defsystem "process-backend-uiop"
-  :version "0.3.14"
+  :version "0.4.0"
   :description "UIOP backend for process-protocol"
   :author "Nikolai Matiushev"
   :license "MIT"
-  :depends-on ((:version "process-protocol" "0.5.0")
+  :depends-on ((:version "process-protocol" "0.10.0")
                "encoding-protocol" (:version "concurrency-protocol" "0.1.0"))
 
   :serial t
@@ -13,14 +13,15 @@
   :in-order-to ((test-op (test-op "process-backend-uiop/tests"))))
 
 (defsystem "process-backend-uiop/tests"
-  :depends-on ("process-backend-uiop" (:version "process-protocol" "0.5.0") "rove")
+  :depends-on ("process-backend-uiop" (:version "process-protocol" "0.10.0") "rove")
   :pathname "tests"
   :serial t
   :components ((:file "package")
                (:file "backend-test")
                (:file "tree-test")
                (:file "inherit-test")
-               (:file "directory-test"))
+               (:file "directory-test")
+               (:file "hardening-test"))
   :perform (test-op (o c)
                     (unless (symbol-call :rove :run c)
                       (error "tests failed for ~A" (component-name c)))))
