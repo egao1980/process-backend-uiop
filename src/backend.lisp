@@ -749,7 +749,8 @@ exits ends the thread. → a feed for %STOP-FEED."
                     #-(and sbcl (not (or win32 windows)))
                     (write-sequence octets stream)
                     (error () nil))
-               (ignore-errors (close stream :abort t))))
+               (handler-case (close stream) ; flushes what WRITE-SEQUENCE buffered
+                 (error () (ignore-errors (close stream :abort t))))))
            :name "process-backend-uiop feed")
           stop)))
 
