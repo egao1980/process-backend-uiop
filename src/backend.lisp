@@ -605,6 +605,12 @@ belong to another process (#40). Checking reaps a child that has exited."
   (unless (process-protocol:process-exit-code handle)
     (%kill-child handle force)))
 
+(defun %group-may-signal-p (handle)
+  "True when HANDLE's process group id still belongs to its launch: the child
+is not reaped yet, or the group had members when it was reaped (#40)."
+  (or (null (process-protocol:process-exit-code handle))
+      (handle-group-alive% handle)))
+
 (defun %kill-tree (handle force)
   "Signal HANDLE's whole tree. HANDLE was launched with :PROCESS-GROUP T."
   (let ((pid (handle-pid handle)))
@@ -622,11 +628,106 @@ belong to another process (#40). Checking reaps a child that has exited."
        #+(and sbcl (not (or win32 windows)))
        ;; The group outlives its leader while any member runs. Once reaped with
        ;; no member left, the id is no longer ours (#40).
-       (when (or (null (process-protocol:process-exit-code handle))
-                 (handle-group-alive% handle))
+       (when (%group-may-signal-p handle)
          (%killpg pid (if force 9 15)))
        #-(and sbcl (not (or win32 windows)))
        (%kill-live-child handle force)))))
+
+;;; Explicit child signals (process-protocol 0.13.0, #42)
+;;;
+;;; PROCESS-SEND-SIGNAL is separate from PROCESS-KILL so older backends never
+;;; receive an explicit signal through extra keywords to KILL. Unix SBCL, ECL
+;;; and CCL send the numeric signal with kill(2); SBCL sends :tree t to the
+;;; group with killpg(2), reusing the launch-time group check and the reap-time
+;;; group lifetime (#40). UIOP / SBCL cannot start a Windows child in a new
+;;; console process group, so Windows signals PROCESS-NOT-SUPPORTED rather
+;;; than falling back to termination.
+
+(defun %signal-delivery-supported-p ()
+  #+(and (or sbcl ecl ccl) (not (or win32 windows))) t
+  #-(and (or sbcl ecl ccl) (not (or win32 windows))) nil)
+
+(defun %group-signal-supported-p ()
+  #+(and sbcl (not (or win32 windows))) t
+  #-(and sbcl (not (or win32 windows))) nil)
+
+#+(and sbcl (not (or win32 windows)))
+(defun %send-pid-signal (pid signum)
+  "kill(2) PID with SIGNUM. A gone child (ESRCH) is not an error."
+  (sb-alien:alien-funcall
+   (sb-alien:extern-alien "kill" (function sb-alien:int sb-alien:int sb-alien:int))
+   pid signum))
+
+#+(and ecl (not (or win32 windows)))
+(defun %send-pid-signal (pid signum)
+  "Send SIGNUM to PID with ECL's killpid. A gone child (ESRCH) is not an error."
+  (si:killpid pid signum))
+
+#+(and ccl (not (or win32 windows)))
+(defun %send-pid-signal (pid signum)
+  "kill(2) PID with SIGNUM. A gone child (ESRCH) is not an error."
+  (ccl:external-call "kill" :int pid :int signum :int))
+
+#-(and (or sbcl ecl ccl) (not (or win32 windows)))
+(defun %send-pid-signal (pid signum)
+  (declare (ignore pid signum))
+  (error 'process-protocol:process-not-supported
+         :message "child signal delivery is unsupported on this platform"))
+
+#+(and sbcl (not (or win32 windows)))
+(defun %send-group-signal (pid signum)
+  "killpg(2) PID's process group with SIGNUM. A gone group (ESRCH) is not an error."
+  (%killpg pid signum))
+
+#-(and sbcl (not (or win32 windows)))
+(defun %send-group-signal (pid signum)
+  (declare (ignore pid signum))
+  (error 'process-protocol:process-not-supported
+         :message "process-group signal delivery is unsupported on this platform"))
+
+(defun %require-signal-support ()
+  (unless (%signal-delivery-supported-p)
+    (error 'process-protocol:process-not-supported
+           :message "child signal delivery is unsupported on this platform")))
+
+(defun %signal-live-child (handle signum)
+  "Send SIGNUM to HANDLE's direct child unless it was reaped: after the reap its
+pid may belong to another process (#40). Checking reaps an exited child."
+  (%require-signal-support)
+  (unless (process-protocol:process-exit-code handle)
+    (let ((pid (handle-pid handle)))
+      (unless (typep pid '(integer 1))
+        (error 'process-protocol:process-not-supported
+               :message "child signal delivery needs a known child pid"))
+      (%send-pid-signal pid signum))))
+
+(defun %signal-group (handle signum)
+  "Send SIGNUM to HANDLE's process group. HANDLE was launched with
+:PROCESS-GROUP T; the group lifetime check matches PROCESS-KILL (#40)."
+  (unless (%group-signal-supported-p)
+    (error 'process-protocol:process-not-supported
+           :message "process-group signal delivery is unsupported on this platform"))
+  (let ((pid (handle-pid handle)))
+    (if (null pid)
+        (%signal-live-child handle signum)
+        (when (%group-may-signal-p handle)
+          (%send-group-signal pid signum)))))
+
+(defmethod process-protocol:process-send-signal
+    ((handle uiop-process-handle) signum &key tree)
+  (check-type signum integer)
+  (if tree
+      (if (handle-process-group-p handle)
+          (%signal-group handle signum)
+          (restart-case
+              (error 'process-protocol:process-group-error
+                     :command (handle-command handle) :process handle
+                     :message "signal :tree t needs a handle launched with :process-group t")
+            (continue ()
+              :report "Send the signal to the direct child only."
+              (%signal-live-child handle signum))))
+      (%signal-live-child handle signum))
+  t)
 
 ;;; Files
 
