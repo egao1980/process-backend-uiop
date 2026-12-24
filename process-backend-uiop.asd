@@ -18,7 +18,7 @@
 
 (defsystem "process-backend-uiop/tests"
   :depends-on ("process-backend-uiop" (:version "process-protocol" "0.14.0")
-               (:version "rove" "0.15.0") (:version "rove-fixtures" "0.1.1"))
+               (:version "rove" "0.15.1") (:version "rove-fixtures" "0.1.2"))
   :pathname "tests"
   :serial t
   :components ((:file "package")
