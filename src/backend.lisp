@@ -865,14 +865,10 @@ T / :INTERACTIVE) as is."
     (stream (%stream-octets input encoding))
     (t input)))
 
-(defun %input-file (octets temps)
-  "OCTETS (from %INPUT-OCTETS) as a UIOP :INPUT argument: octets go through a 0600
-temp file (pushed on the TEMPS cell) so nothing is decoded; anything else as is."
-  (if (typep octets 'octets)
-      (let ((p (%temp-file "process-in")))
-        (push p (car temps))
-        (%write-octets octets p))
-      octets))
+(defstruct (feed (:constructor %new-feed ()))
+  "A thread writing a child's stdin, and the flag that tells it to stop."
+  (thread nil)
+  (stop nil))
 
 #+(and sbcl (not (or win32 windows)))
 (progn
@@ -903,13 +899,13 @@ temp file (pushed on the TEMPS cell) so nothing is decoded; anything else as is.
               ((= (sb-alien:get-errno) sb-unix:eintr) 0)
               (t +poll-closed+)))))
 
-  (defun %feed-fd (fd octets stop)
+  (defun %feed-fd (fd octets feed)
     "Write OCTETS to FD (blocking pipe) in chunks that cannot block, polling 100 ms
-at a time, until done, the reader is gone (POLLERR / POLLHUP / EPIPE) or STOP's
-car is true (process-backend-uiop: a feed outlived its run on Linux CI)."
+at a time, until done, the reader is gone (POLLERR / POLLHUP / EPIPE) or FEED's
+stop flag is set (process-backend-uiop: a feed outlived its run on Linux CI)."
     (let ((start 0) (end (length octets)))
       (sb-sys:with-pinned-objects (octets)
-        (loop while (and (< start end) (not (car stop)))
+        (loop while (and (< start end) (not (feed-stop feed)))
               do (let ((revents (%poll-out fd 100)))
                    (cond ((logtest revents +poll-closed+) (return))
                          ((logtest revents +pollout+)
@@ -923,22 +919,23 @@ car is true (process-backend-uiop: a feed outlived its run on Linux CI)."
 (defun %start-feed (stream octets)
   "Start writing OCTETS to STREAM (the child's stdin pipe) in a thread that closes
 STREAM when it ends; only that thread closes it. A child that stops reading or
-exits ends the thread. → a feed for %STOP-FEED."
-  (let ((stop (list nil)))
-    (list (stack-concurrency:make-thread
+exits ends the thread. → a FEED for %STOP-FEED."
+  (let ((feed (%new-feed)))
+    (setf (feed-thread feed)
+          (stack-concurrency:make-thread
            (lambda ()
              (unwind-protect
                   (handler-case
                       #+(and sbcl (not (or win32 windows)))
                     (progn (finish-output stream)
-                      (%feed-fd (sb-sys:fd-stream-fd stream) octets stop))
+                      (%feed-fd (sb-sys:fd-stream-fd stream) octets feed))
                     #-(and sbcl (not (or win32 windows)))
                     (write-sequence octets stream)
                     (error () nil))
                (handler-case (close stream) ; flushes what WRITE-SEQUENCE buffered
                  (error () (ignore-errors (close stream :abort t))))))
-           :name "process-backend-uiop feed")
-          stop)))
+           :name "process-backend-uiop feed"))
+    feed))
 
 (defun %stop-feed (feed stream)
   "End FEED (%START-FEED; NIL: nothing) once the child is gone. SBCL on Unix: the
@@ -948,8 +945,8 @@ blocked (a descendant holds stdin open and does not read) has its pipe closed
 under it."
   (declare (ignorable stream))
   (when feed
-    (destructuring-bind (thread stop) feed
-      (setf (car stop) t)
+    (let ((thread (feed-thread feed)))
+      (setf (feed-stop feed) t)
       #-(and sbcl (not (or win32 windows)))
       (when (stack-concurrency:thread-alive-p thread)
         (ignore-errors (close stream :abort t)))
@@ -1030,27 +1027,46 @@ limit gives the child SIGPIPE / EPIPE on its next write."
     (stack-concurrency:make-thread (lambda () (%drain-octets stream limit))
                                    :name "process-backend-uiop drain")))
 
+(defstruct (deadline (:constructor %new-deadline (timeout)))
+  "One timeout shared by every wait of one call; CONTINUE moves its expiry."
+  (timeout 0 :type real)
+  (expiry 0 :type integer))
+
+(defun %extend-deadline (deadline)
+  "Set DEADLINE's expiry to its timeout from now. → DEADLINE."
+  (setf (deadline-expiry deadline)
+        (+ (get-internal-real-time)
+           (ceiling (* (deadline-timeout deadline) internal-time-units-per-second))))
+  deadline)
+
 (defun %make-deadline (timeout)
-  "A deadline cell for TIMEOUT seconds from now, or NIL for no timeout. Shared
-by every wait of one call; CONTINUE moves it."
-  (when timeout
-    (list timeout (+ (get-internal-real-time)
-                     (ceiling (* timeout internal-time-units-per-second))))))
+  "A deadline TIMEOUT seconds from now, or NIL for no timeout."
+  (when timeout (%extend-deadline (%new-deadline timeout))))
 
 (defun %deadline-passed-p (deadline)
-  (>= (get-internal-real-time) (second deadline)))
+  (>= (get-internal-real-time) (deadline-expiry deadline)))
+
+(defun %poll-until (predicate &optional deadline)
+  "Call PREDICATE until it returns true (→ that value) or DEADLINE (NIL: none)
+passes (→ NIL), sleeping 1 ms at first, doubled up to 50 ms."
+  (let ((pause 0.001))
+    (loop
+      (let ((value (funcall predicate)))
+        (when value (return value)))
+      (when (and deadline (%deadline-passed-p deadline))
+        (return nil))
+      (sleep pause)
+      (setf pause (min 0.05 (* pause 2))))))
 
 (defun %signal-timeout (handle deadline what)
   "PROCESS-TIMEOUT-ERROR for HANDLE. CONTINUE gives DEADLINE another timeout from now."
-  (let ((timeout (first deadline)))
+  (let ((timeout (deadline-timeout deadline)))
     (restart-case
         (error 'process-protocol:process-timeout-error
                :command (handle-command handle) :timeout timeout :process handle)
       (continue ()
         :report (lambda (s) (format s "Wait another ~a seconds for ~a." timeout what))
-        (setf (second deadline)
-              (+ (get-internal-real-time)
-                 (ceiling (* timeout internal-time-units-per-second))))
+        (%extend-deadline deadline)
         nil))))
 
 (defun %drain-done-p (thread)
@@ -1069,14 +1085,9 @@ child wait; on expiry PROCESS-TIMEOUT-ERROR + CONTINUE. → (values octets trunc
                    (if (null deadline)
                        (stack-concurrency:join-thread thread)
                        (loop
-                         (let ((pause 0.001))
-                           (loop until (or (%drain-done-p thread)
-                                           (%deadline-passed-p deadline))
-                                 do (sleep pause)
-                                    (setf pause (min 0.05 (* pause 2))))
-                           (when (%drain-done-p thread)
-                             (return (stack-concurrency:join-thread thread)))
-                           (%signal-timeout handle deadline "the output")))))
+                         (when (%poll-until (lambda () (%drain-done-p thread)) deadline)
+                           (return (stack-concurrency:join-thread thread)))
+                         (%signal-timeout handle deadline "the output"))))
                 (stack-concurrency:thread-failed (c)
                   (%wrap command "cannot read output" c)))))
         (typecase (first result)
@@ -1125,16 +1136,16 @@ octets. File capture has no pipe to close at the limit (compute-protocol#15)."
 still running. OVER-LIMIT (NIL or a function): when it returns true the child
 (its tree with :PROCESS-GROUP T) is killed, as a closed pipe would stop it."
   (let ((info (handle-info handle))
-        (pause 0.001))
-    (loop
-      (unless (uiop:process-alive-p info)
-        (return (%reap handle)))
-      (when (and over-limit (funcall over-limit))
-        (return (%kill-and-reap handle)))
-      (when (and deadline (%deadline-passed-p deadline))
-        (return nil))
-      (sleep pause)
-      (setf pause (min 0.05 (* pause 2))))))
+        (code nil))
+    (when (%poll-until (lambda ()
+                         (cond ((not (uiop:process-alive-p info))
+                                (setf code (%reap handle))
+                                t)
+                               ((and over-limit (funcall over-limit))
+                                (setf code (%kill-and-reap handle))
+                                t)))
+                       deadline)
+      code)))
 
 (defun %wait (handle deadline &optional over-limit)
   "Exit code of HANDLE. With DEADLINE (%MAKE-DEADLINE), PROCESS-TIMEOUT-ERROR +
@@ -1233,7 +1244,7 @@ A launch error is wrapped as PROCESS-ERROR naming COMMAND."
                          (error-p (process-protocol:normalize-capture error :error))
                          (t :octets)))
          (pipes (%pipe-capture-p))
-         (temps (list '()))
+         (temps '())
          (handle nil)
          (feed nil)
          (feed-stream nil)
@@ -1244,11 +1255,17 @@ A launch error is wrapped as PROCESS-ERROR naming COMMAND."
                   ;; With pipes, octets go to stdin through a pipe: no file
                   ;; holds them (process-protocol#29).
                   (fed (and pipes (typep octets 'octets)))
-                  (in (if fed :stream (%input-file octets temps)))
+                  (in (cond (fed :stream)
+                            ;; Octets go through a 0600 temp file, so nothing is decoded.
+                            ((typep octets 'octets)
+                             (let ((path (%temp-file "process-in")))
+                               (push path temps)
+                               (%write-octets octets path)))
+                            (t octets)))
                   (out-file (when (and out-kind (not pipes))
-                              (car (push (%temp-file "process-out") (car temps)))))
+                              (car (push (%temp-file "process-out") temps))))
                   (err-file (when (and err-kind (not pipes))
-                              (car (push (%temp-file "process-err") (car temps)))))
+                              (car (push (%temp-file "process-err") temps))))
                   (info (let ((out-spec (if (and pipes out-kind) :stream out-file))
                               (err-spec (if (and pipes err-kind) :stream err-file)))
                           (apply #'%launch command cmd in out-spec err-spec directory env-keys
@@ -1288,7 +1305,7 @@ A launch error is wrapped as PROCESS-ERROR naming COMMAND."
         (when (and handle (not finished))
           (%kill-and-reap handle))
         (%stop-feed feed feed-stream)
-        (mapc #'uiop:delete-file-if-exists (car temps))))))
+        (mapc #'uiop:delete-file-if-exists temps)))))
 
 (defmethod process-protocol:backend-launch
     ((backend uiop-process-backend) command
