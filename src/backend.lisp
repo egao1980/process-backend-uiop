@@ -1193,6 +1193,20 @@ failed with EFAULT, with a warning each time."
 (defmacro with-chdir-retry ((directory) &body body)
   `(%call-with-chdir-retry ,directory (lambda () ,@body)))
 
+(defun %launch (command cmd in out err directory env-keys &rest keys)
+  "Start CMD (from %COMMAND-AND-ENV) with stdin IN, stdout OUT and stderr ERR in
+DIRECTORY. KEYS: more UIOP:LAUNCH-PROGRAM arguments. → the process-info.
+A launch error is wrapped as PROCESS-ERROR naming COMMAND."
+  (handler-case
+      (with-chdir-retry (directory)
+        (with-private-std-handles (in out err)
+          (apply #'uiop:launch-program cmd
+                 :input in :output out :error-output err
+                 (append keys
+                         (when directory (list :directory directory))
+                         env-keys))))
+    (error (c) (%wrap command "cannot run program" c))))
+
 (defmethod process-protocol:backend-run
     ((backend uiop-process-backend) command
      &key input (output :octets) (error-output :octets error-output-p) (error nil error-p)
@@ -1227,18 +1241,8 @@ failed with EFAULT, with a warning each time."
                               (car (push (%temp-file "process-err") (car temps)))))
                   (info (let ((out-spec (if (and pipes out-kind) :stream out-file))
                               (err-spec (if (and pipes err-kind) :stream err-file)))
-                          (handler-case
-                              (with-chdir-retry (directory)
-                                (with-private-std-handles (in out-spec err-spec)
-                                  (apply #'uiop:launch-program cmd
-                                         :input in
-                                         :output out-spec
-                                         :error-output err-spec
-                                         (append (when pipes
-                                                   (list :element-type '(unsigned-byte 8)))
-                                                 (when directory (list :directory directory))
-                                                 env-keys))))
-                            (error (c) (%wrap command "cannot run program" c)))))
+                          (apply #'%launch command cmd in out-spec err-spec directory env-keys
+                                 (when pipes (list :element-type '(unsigned-byte 8))))))
                   ;; Drain before anything can block: a full pipe stalls the child.
                   (out-drain (when pipes (%start-drain (uiop:process-info-output info)
                                                        output-limit)))
@@ -1287,21 +1291,9 @@ failed with EFAULT, with a warning each time."
     (multiple-value-bind (cmd env-keys) (%command-and-env command shell env env-mode directory)
       (%make-handle
        command
-       (handler-case
-           (let ((in (or input :stream))
-                 (out (or output :stream))
-                 (err (or error-output :stream)))
-             (with-chdir-retry (directory)
-               (with-private-std-handles (in out err)
-                 (apply #'uiop:launch-program cmd
-                        :input in
-                        :output out
-                        :error-output err
-                        :element-type element-type
-                        :external-format external-format
-                        (append (when directory (list :directory directory))
-                                env-keys)))))
-         (error (c) (%wrap command "cannot run program" c)))
+       (%launch command cmd (or input :stream) (or output :stream) (or error-output :stream)
+                directory env-keys
+                :element-type element-type :external-format external-format)
        process-group))))
 
 (defmethod process-protocol:process-wait ((handle uiop-process-handle) &key timeout)
