@@ -818,20 +818,32 @@ is the user's own)."
     (write-sequence octets s))
   path)
 
-(defun %read-octets (path)
-  (with-open-file (s path :element-type '(unsigned-byte 8))
-    (let* ((v (make-array (file-length s) :element-type '(unsigned-byte 8)))
-           (n (read-sequence v s)))
-      (if (= n (length v)) v (subseq v 0 n)))))
+(defun %read-stream-octets (stream &optional limit)
+  "Read binary STREAM to EOF, or until LIMIT octets (NIL: no limit).
+→ (values octets truncated-p)."
+  (let ((chunks '())
+        (total 0)
+        (truncated nil))
+    (loop (let ((size (if limit (min 65536 (- limit total)) 65536)))
+            (when (zerop size)
+              ;; At the cap: one more byte tells a cut from an exact fit.
+              (setf truncated (and (read-byte stream nil nil) t))
+              (return))
+            (let* ((buf (make-array size :element-type '(unsigned-byte 8)))
+                   (n (read-sequence buf stream)))
+              (when (zerop n) (return))
+              (push (if (= n size) buf (subseq buf 0 n)) chunks)
+              (incf total n))))
+    (let ((out (make-array total :element-type '(unsigned-byte 8)))
+          (start 0))
+      (dolist (chunk (nreverse chunks))
+        (replace out chunk :start1 start)
+        (incf start (length chunk)))
+      (values out truncated))))
 
 (defun %stream-octets (stream encoding)
   (if (subtypep (stream-element-type stream) '(unsigned-byte 8))
-      (let ((out (make-array 0 :element-type '(unsigned-byte 8) :adjustable t :fill-pointer 0))
-            (buf (make-array 65536 :element-type '(unsigned-byte 8))))
-        (loop for n = (read-sequence buf stream)
-              while (plusp n)
-              do (loop for i below n do (vector-push-extend (aref buf i) out)))
-        (coerce out '(simple-array (unsigned-byte 8) (*))))
+      (values (%read-stream-octets stream))
       (encoding-protocol:encode-to-octets (uiop:slurp-stream-string stream) :encoding encoding)))
 
 (defun %input-octets (input encoding)
@@ -998,26 +1010,7 @@ cut is dropped."
 → (values octets truncated-p), or the error that stopped the read. Closing at the
 limit gives the child SIGPIPE / EPIPE on its next write."
   (handler-case
-      (unwind-protect
-           (let ((chunks '())
-                 (total 0)
-                 (truncated nil))
-             (loop (let* ((size (if limit (min 65536 (- limit total)) 65536)))
-                     (when (zerop size)
-                       ;; At the cap: one more byte tells a cut from an exact fit.
-                       (setf truncated (and (read-byte stream nil nil) t))
-                       (return))
-                     (let* ((buf (make-array size :element-type '(unsigned-byte 8)))
-                            (n (read-sequence buf stream)))
-                       (when (zerop n) (return))
-                       (push (if (= n (length buf)) buf (subseq buf 0 n)) chunks)
-                       (incf total n))))
-             (let ((out (make-array total :element-type '(unsigned-byte 8)))
-                   (start 0))
-               (dolist (chunk (nreverse chunks))
-                 (replace out chunk :start1 start)
-                 (incf start (length chunk)))
-               (values out truncated)))
+      (unwind-protect (%read-stream-octets stream limit)
         (ignore-errors (close stream :abort t)))
     (error (c) c)))
 
