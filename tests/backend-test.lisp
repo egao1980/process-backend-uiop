@@ -30,18 +30,6 @@ under bash."
 (defun utf8 (octets)
   (encoding-protocol:decode-octets octets :encoding :utf-8))
 
-(defun call-with-parent-env (name value thunk)
-  (let ((old (process-protocol:environment-variable name)))
-    (handler-case (setf (process-protocol:environment-variable name) value)
-      (process-protocol:environment-unsupported-error ()
-        (return-from call-with-parent-env (skip "cannot set a variable in this process"))))
-    (unwind-protect (funcall thunk)
-      (setf (process-protocol:environment-variable name) old))))
-
-(defmacro with-parent-env ((name value) &body body)
-  "Run BODY with NAME=VALUE in this process's environment (skip if impossible)."
-  `(call-with-parent-env ,name ,value (lambda () ,@body)))
-
 ;;; Existing behaviour
 
 (deftest run-echo
@@ -174,6 +162,18 @@ under bash."
 
 (defparameter *probe* "PROCESS_BACKEND_UIOP_PROBE")
 
+(deffixture inherited-probe ()
+  "*PROBE*=inherited in this process's environment, restored afterwards.
+Yields NIL when this Lisp cannot set a variable."
+  (let* ((old (process-protocol:environment-variable *probe*))
+         (settable (handler-case
+                       (progn (setf (process-protocol:environment-variable *probe*) "inherited")
+                         t)
+                     (process-protocol:environment-unsupported-error () nil))))
+    (yield settable)
+    (when settable
+      (setf (process-protocol:environment-variable *probe*) old))))
+
 (defun child-var (name &rest keys)
   (multiple-value-bind (code out)
       (apply #'process-protocol:run
@@ -193,25 +193,30 @@ under bash."
 
 (deftest env-merges-inherited
   (with-programs ("sh")
-    (with-parent-env (*probe* "inherited")
-      (ok (equal "inherited" (child-var *probe* :env '(("FOO" . "1")))))
-      (ok (equal "over" (child-var *probe* :env (list (cons *probe* "over")))))
-      ;; 0.2 call shape: "NAME=VALUE" strings, now merged.
-      (ok (equal "inherited" (child-var *probe* :env '("FOO=1"))))
-      (ok (equal "" (child-var *probe* :env (list (cons *probe* nil))))))))
+    (with-fixture (inherited inherited-probe)
+      (if (not inherited)
+          (skip "cannot set a variable in this process")
+          (progn
+            (ok (equal "inherited" (child-var *probe* :env '(("FOO" . "1")))))
+            (ok (equal "over" (child-var *probe* :env (list (cons *probe* "over")))))
+            ;; 0.2 call shape: "NAME=VALUE" strings, now merged.
+            (ok (equal "inherited" (child-var *probe* :env '("FOO=1"))))
+            (ok (equal "" (child-var *probe* :env (list (cons *probe* nil))))))))))
 
 (deftest env-replace
   (with-programs ("sh")
-    (with-parent-env (*probe* "inherited")
-      (let ((env (append '(("ONLY" . "1"))
-                         ;; Windows programs need these to start at all.
-                         (when (windows-p)
-                           (loop for name in '("SYSTEMROOT" "PATH")
-                                 for value = (process-protocol:environment-variable name)
-                                 when value collect (cons name value))))))
-        (ok (equal "1" (child-var "ONLY" :env env :env-mode :replace)))
-        ;; On Unix ENV has no PATH: "sh" was still found through the parent's PATH.
-        (ok (equal "" (child-var *probe* :env env :env-mode :replace)))))))
+    (with-fixture (inherited inherited-probe)
+      (if (not inherited)
+          (skip "cannot set a variable in this process")
+          (let ((env (append '(("ONLY" . "1"))
+                             ;; Windows programs need these to start at all.
+                             (when (windows-p)
+                               (loop for name in '("SYSTEMROOT" "PATH")
+                                     for value = (process-protocol:environment-variable name)
+                                     when value collect (cons name value))))))
+            (ok (equal "1" (child-var "ONLY" :env env :env-mode :replace)))
+            ;; On Unix ENV has no PATH: "sh" was still found through the parent's PATH.
+            (ok (equal "" (child-var *probe* :env env :env-mode :replace))))))))
 
 (deftest env-launch
   (with-programs ("sh")
@@ -350,19 +355,61 @@ under bash."
 (deftest env-unset-is-distinct-from-empty
   (if (windows-p)
       (skip "Unix environment")
-      (with-parent-env (*probe* "inherited")
-        (flet ((child (env mode)
-                 (multiple-value-bind (code out)
-                     (process-protocol:run
-                      (list "/bin/sh" "-c"
-                            (format nil "printf '%s|%s' \"$FOO\" \"${~a-missing}\"" *probe*))
-                      :env env :env-mode mode :output :string)
-                   (ok (eql 0 code))
-                   out)))
-          (ok (equal "1|inherited" (child '("FOO=1") :merge)))
-          (ok (equal "1|" (child (list "FOO=1" (cons *probe* "")) :merge)))
-          (ok (equal "1|missing" (child (list "FOO=1" (cons *probe* nil)) :merge)))
-          (ok (equal "1|missing" (child '("FOO=1") :replace)))))))
+      (with-fixture (inherited inherited-probe)
+        (if (not inherited)
+            (skip "cannot set a variable in this process")
+            (flet ((child (env mode)
+                     (multiple-value-bind (code out)
+                         (process-protocol:run
+                          (list "/bin/sh" "-c"
+                                (format nil "printf '%s|%s' \"$FOO\" \"${~a-missing}\"" *probe*))
+                          :env env :env-mode mode :output :string)
+                       (ok (eql 0 code))
+                       out)))
+              (ok (equal "1|inherited" (child '("FOO=1") :merge)))
+              (ok (equal "1|" (child (list "FOO=1" (cons *probe* "")) :merge)))
+              (ok (equal "1|missing" (child (list "FOO=1" (cons *probe* nil)) :merge)))
+              (ok (equal "1|missing" (child '("FOO=1") :replace))))))))
+
+(deftest env-path-finds-bare-program
+  ;; #58: a bare program is looked up in the child's PATH, not the parent's.
+  (if (windows-p)
+      (skip "Unix PATH")
+      (progn
+        (with-fixture (dir tool-dir)
+          (let ((path (string-right-trim "/" (uiop:native-namestring dir))))
+            (multiple-value-bind (code out)
+                (process-protocol:run '("pbu-tool") :env (list (cons "PATH" path))
+                                                    :output :string)
+              (ok (eql 0 code))
+              (ok (equal (format nil "found~%") out)))))
+        (with-fixture (dir tool-on-parent-path)
+          (declare (ignore dir))
+          (ok (signals (process-protocol:run '("pbu-tool")
+                                             :env '(("ONLY" . "1")) :env-mode :replace)
+                       'process-protocol:process-error)
+              ":replace without PATH does not search the parent's PATH")))))
+
+(deffixture tool-dir ()
+  "A fresh directory holding an executable sh script pbu-tool (prints found)."
+  (let* ((dir (uiop:ensure-directory-pathname
+               (merge-pathnames (format nil "pbu-path-~36R" (random (expt 36 8)))
+                                (uiop:temporary-directory))))
+         (script (merge-pathnames "pbu-tool" dir)))
+    (ensure-directories-exist script)
+    (with-open-file (s script :direction :output :if-exists :supersede)
+      (format s "#!/bin/sh~%echo found~%"))
+    (process-protocol:run (list "/bin/chmod" "755" (uiop:native-namestring script)))
+    (yield dir)
+    (uiop:delete-directory-tree dir :validate t)))
+
+(deffixture tool-on-parent-path (tool-dir)
+  "TOOL-DIR at the front of this process's PATH, restored afterwards."
+  (let ((old (process-protocol:environment-variable "PATH")))
+    (setf (process-protocol:environment-variable "PATH")
+          (format nil "~a~@[:~a~]" (string-right-trim "/" (uiop:native-namestring tool-dir)) old))
+    (yield tool-dir)
+    (setf (process-protocol:environment-variable "PATH") old)))
 
 ;;; Pipe capture (egao1980/compute-backend-seatbelt#2)
 

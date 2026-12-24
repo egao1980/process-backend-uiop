@@ -8,22 +8,6 @@
 (defun use-uiop-process-backend ()
   (setf process-protocol:*process-backend* (make-uiop-process-backend)))
 
-(defclass uiop-process-handle (process-protocol:process-handle)
-  ((info :initarg :info :reader handle-info)
-   (command :initarg :command :initform nil :reader handle-command)
-   (pid :initarg :pid :initform nil :reader handle-pid)
-   (process-group :initarg :process-group :initform nil :reader handle-process-group-p
-                  :documentation "T when launched with :PROCESS-GROUP T (Unix: PID is the group id).")
-   (job :initarg :job :initform nil :reader handle-job
-        :documentation "Windows (SBCL): the job object holding the child's tree, or NIL.")
-   (reap-lock :initform (stack-concurrency:make-lock :name "process reap")
-              :reader handle-reap-lock
-              :documentation "Held while reaping (%REAP, #24).")
-   (group-alive :initform t :accessor handle-group-alive%
-                :documentation "Unix, :PROCESS-GROUP T: NIL once the group had no member
-left when the child was reaped. Its id may then belong to another group (#40).")
-   (exit-code :initform nil :accessor handle-exit-code%)))
-
 (deftype octets () '(vector (unsigned-byte 8)))
 
 (defun %empty-octets ()
@@ -181,16 +165,16 @@ pass a verbatim command line)."
         (cond
           ((not (process-protocol:windows-p)) command)
           ((and (stringp (first command)) (%batch-program-p (first command)))
-           #+(or sbcl ecl clasp) (%windows-batch-command command)
-           #-(or sbcl ecl clasp)
-           (if (every (lambda (a) (and (stringp a) (%plain-batch-argument-p a))) (rest command))
-               command
-               (error 'process-protocol:process-error
-                      :command command
-                      :message (format nil "batch file arguments with cmd.exe syntax are not supported on ~a"
-                                       (lisp-implementation-type)))))
-          (#+(or sbcl ecl clasp) t #-(or sbcl ecl clasp) nil
-           (%windows-cmd-command command))
+           (cond
+             ((%verbatim-command-line-p) (%windows-batch-command command))
+             ((every (lambda (a) (and (stringp a) (%plain-batch-argument-p a))) (rest command))
+              command)
+             (t
+              (error 'process-protocol:process-error
+                     :command command
+                     :message (format nil "batch file arguments with cmd.exe syntax are not supported on ~a"
+                                      (lisp-implementation-type))))))
+          ((%verbatim-command-line-p) (%windows-cmd-command command))
           (t command)))
        (string
         (error 'process-protocol:process-error
@@ -226,11 +210,23 @@ LAUNCH-PROGRAM, which a Miser UIOP port older than 2026-12-24 drops (#47)."
                 (loop for name in unsets append (list "-u" name)))
             (process-protocol:environment-strings entries))))
 
-#+(or ccl ecl)
-(defun %check-program-present (command directory)
-  "On Unix these Lisps report exec failure as an ordinary child exit.
-Check for a missing file before launching, without guessing from the status
-or stderr. Leave actual executable selection and permissions to exec."
+(defun %child-path (env env-mode)
+  "The child's PATH given ENV and ENV-MODE, or NIL when it has none."
+  (let ((parent (process-protocol:environment-variable "PATH")))
+    (if (and (null env) (eq env-mode :merge))
+        parent
+        (cdr (assoc "PATH"
+                    (process-protocol:merge-environment
+                     env :base (when parent (list (concatenate 'string "PATH=" parent)))
+                     :mode env-mode :case-insensitive nil)
+                    :test #'string=)))))
+
+(defun %check-program-present (command directory env env-mode)
+  "For Lisps that report exec failure as an ordinary child exit on Unix
+(%EXEC-FAILURE-IS-EXIT-P): check for a missing file before launching, without
+guessing from the status or stderr. Leave actual executable selection and
+permissions to exec. A bare name is looked up in the child's PATH (ENV /
+ENV-MODE, #58), as env(1) and exec do."
   (let ((program (first command)))
     (when (and (uiop:os-unix-p) (stringp program))
       (flet ((resolve-dir (dir base)
@@ -244,7 +240,7 @@ or stderr. Leave actual executable selection and permissions to exec."
               (file (uiop:parse-native-namestring program)))
           (unless (if (find #\/ program)
                       (uiop:file-exists-p (uiop:merge-pathnames* file cwd))
-                      (loop for entry in (uiop:split-string (or (process-protocol:environment-variable "PATH") "/usr/bin:/bin")
+                      (loop for entry in (uiop:split-string (or (%child-path env env-mode) "/usr/bin:/bin")
                                                             :separator ":")
                             for dir = (resolve-dir entry cwd)
                             thereis (uiop:file-exists-p (uiop:merge-pathnames* file dir))))
@@ -253,11 +249,10 @@ or stderr. Leave actual executable selection and permissions to exec."
 
 (defun %command-and-env (command shell env env-mode directory)
   "→ (values uiop-command extra-launch-keys)."
-  (declare (ignorable directory))
   (check-type env-mode (member :merge :replace))
   (let ((cmd (%normalize-command command shell)))
-    #+(or ccl ecl)
-    (when (consp cmd) (%check-program-present cmd directory))
+    (when (and (%exec-failure-is-exit-p) (consp cmd))
+      (%check-program-present cmd directory env env-mode))
     (if (and (null env) (eq env-mode :merge))
         (values cmd '())
         (let ((base (%inherited-environment)))
@@ -293,169 +288,6 @@ or stderr. Leave actual executable selection and permissions to exec."
 ;;; so walking parent pids misses it (egao1980/process-backend-uiop#13).
 ;;; Other Windows Lisps, or a failed assignment: taskkill /T /F /PID.
 
-(defun %group-supported-p ()
-  (or (process-protocol:windows-p)
-      #+sbcl t
-      #-sbcl nil))
-
-#+(and sbcl (not (or win32 windows)))
-(progn
-  (defun %getpgid (pid)
-    (sb-alien:alien-funcall
-     (sb-alien:extern-alien "getpgid" (function sb-alien:int sb-alien:int))
-     pid))
-
-  (defun %killpg (pgid signal)
-    "killpg(2). A group that no longer exists (ESRCH) is not an error."
-    (sb-alien:alien-funcall
-     (sb-alien:extern-alien "killpg" (function sb-alien:int sb-alien:int sb-alien:int))
-     pgid signal)))
-
-#+(and sbcl (or win32 windows))
-(progn
-  (defun %close-handle (handle)
-    (sb-alien:alien-funcall
-     (sb-alien:extern-alien "CloseHandle" (function sb-alien:int sb-alien:system-area-pointer))
-     handle))
-
-  (defun %null-sap-p (sap)
-    (zerop (sb-sys:sap-int sap)))
-
-  (defun %job-for-pid (pid)
-    "A new job object holding process PID, or NIL when either call fails."
-    (let ((job (sb-alien:alien-funcall
-                (sb-alien:extern-alien "CreateJobObjectW"
-                                       (function sb-alien:system-area-pointer
-                                                 sb-alien:system-area-pointer
-                                                 sb-alien:system-area-pointer))
-                (sb-sys:int-sap 0) (sb-sys:int-sap 0))))
-      (unless (%null-sap-p job)
-        ;; PROCESS_SET_QUOTA | PROCESS_TERMINATE: what AssignProcessToJobObject needs.
-        (let* ((process (sb-alien:alien-funcall
-                         (sb-alien:extern-alien "OpenProcess"
-                                                (function sb-alien:system-area-pointer
-                                                          (sb-alien:unsigned 32)
-                                                          sb-alien:int
-                                                          (sb-alien:unsigned 32)))
-                         #x0101 0 pid))
-               (assigned (and (not (%null-sap-p process))
-                              (prog1 (/= 0 (sb-alien:alien-funcall
-                                            (sb-alien:extern-alien
-                                             "AssignProcessToJobObject"
-                                             (function sb-alien:int
-                                                       sb-alien:system-area-pointer
-                                                       sb-alien:system-area-pointer))
-                                            job process))
-                                (%close-handle process)))))
-          (if assigned
-              job
-              (progn (%close-handle job) nil))))))
-
-  (defun %terminate-job (job)
-    "TerminateJobObject(JOB, 1): every process in the job exits with code 1."
-    (sb-alien:alien-funcall
-     (sb-alien:extern-alien "TerminateJobObject"
-                            (function sb-alien:int sb-alien:system-area-pointer
-                                      (sb-alien:unsigned 32)))
-     job 1))
-  (defun %job-active-processes (job)
-    "ActiveProcesses of JOB (QueryInformationJobObject,
-JobObjectBasicAccountingInformation = 1), or NIL when the query fails."
-    ;; JOBOBJECT_BASIC_ACCOUNTING_INFORMATION: 4 LARGE_INTEGERs, then DWORDs
-    ;; TotalPageFaultCount, TotalProcesses, ActiveProcesses (DWORD 10), ...
-    (let ((info (make-array 12 :element-type '(unsigned-byte 32) :initial-element 0)))
-      (sb-sys:with-pinned-objects (info)
-        (when (/= 0 (sb-alien:alien-funcall
-                     (sb-alien:extern-alien "QueryInformationJobObject"
-                                            (function sb-alien:int
-                                                      sb-alien:system-area-pointer
-                                                      sb-alien:int
-                                                      sb-alien:system-area-pointer
-                                                      (sb-alien:unsigned 32)
-                                                      sb-alien:system-area-pointer))
-                     job 1 (sb-sys:vector-sap info) 48 (sb-sys:int-sap 0)))
-          (aref info 10)))))
-  (defun %job-process-ids (job)
-    "Ids of the processes in JOB, at most 256 (QueryInformationJobObject,
-JobObjectBasicProcessIdList = 3)."
-    ;; JOBOBJECT_BASIC_PROCESS_ID_LIST: DWORD NumberOfAssignedProcesses, DWORD
-    ;; NumberOfProcessIdsInList, then ULONG_PTR ProcessIdList[] from byte 8.
-    ;; A full buffer fails with ERROR_MORE_DATA but still holds what fits.
-    (let* ((stride (/ sb-vm:n-word-bytes 4))
-           (capacity 256)
-           (info (make-array (+ 2 (* stride capacity))
-                             :element-type '(unsigned-byte 32) :initial-element 0)))
-      (sb-sys:with-pinned-objects (info)
-        (sb-alien:alien-funcall
-         (sb-alien:extern-alien "QueryInformationJobObject"
-                                (function sb-alien:int
-                                          sb-alien:system-area-pointer
-                                          sb-alien:int
-                                          sb-alien:system-area-pointer
-                                          (sb-alien:unsigned 32)
-                                          sb-alien:system-area-pointer))
-         job 3 (sb-sys:vector-sap info) (* 4 (length info)) (sb-sys:int-sap 0)))
-      (loop for i below (min (aref info 1) capacity)
-            collect (aref info (+ 2 (* stride i))))))
-  (defun %open-for-wait (pid)
-    "A SYNCHRONIZE handle on process PID, or NIL."
-    (let ((process (sb-alien:alien-funcall
-                    (sb-alien:extern-alien "OpenProcess"
-                                           (function sb-alien:system-area-pointer
-                                                     (sb-alien:unsigned 32)
-                                                     sb-alien:int
-                                                     (sb-alien:unsigned 32)))
-                    #x00100000 0 pid)))
-      (unless (%null-sap-p process) process)))
-  (defun %wait-for-object (handle milliseconds)
-    "WaitForSingleObject(HANDLE, MILLISECONDS). → T when HANDLE is signalled."
-    (zerop (sb-alien:alien-funcall
-            (sb-alien:extern-alien "WaitForSingleObject"
-                                   (function (sb-alien:unsigned 32)
-                                             sb-alien:system-area-pointer
-                                             (sb-alien:unsigned 32)))
-            handle milliseconds)))
-  (defun %end-job (job &optional (timeout 10))
-    "Terminate JOB, then wait up to TIMEOUT seconds until every process in it is
-gone. TerminateJobObject returns at once; until the processes exit they hold
-their working directory and open files (egao1980/lisp-mcp#56, #21). The job's
-ActiveProcesses count can drop before a process has closed its handles, so
-the processes in the job are opened first and each is waited on: a process
-object is signalled only after its handles are closed and its image is
-unmapped. → T when the job is empty and those processes are gone."
-    (let* ((deadline (+ (get-internal-real-time)
-                        (* timeout internal-time-units-per-second)))
-           (handles (loop for pid in (%job-process-ids job)
-                          for handle = (%open-for-wait pid)
-                          when handle collect handle)))
-      (flet ((remaining-ms ()
-               (max 0 (floor (* 1000 (- deadline (get-internal-real-time)))
-                             internal-time-units-per-second))))
-        (unwind-protect
-             (progn
-               (%terminate-job job)
-               (let ((exited (every (lambda (handle)
-                                      (%wait-for-object handle (remaining-ms)))
-                                    handles)))
-                 (loop
-                   (let ((n (%job-active-processes job)))
-                     (cond ((null n) (return nil))
-                           ((zerop n) (return exited))
-                           ((>= (get-internal-real-time) deadline) (return nil))))
-                   (sleep 0.02))))
-          (mapc #'%close-handle handles))))))
-
-(defun %attach-job (handle)
-  "Windows (SBCL): put HANDLE's child in a new job object; the handle's
-finalizer closes the job handle. Elsewhere, or when that fails: HANDLE as is."
-  #+(and sbcl (or win32 windows))
-  (let* ((pid (handle-pid handle))
-         (job (and pid (%job-for-pid pid))))
-    (when job
-      (setf (slot-value handle 'job) job)
-      (sb-ext:finalize handle (lambda () (%close-handle job)) :dont-save t)))
-  handle)
-
 (defun %group-error (command message &optional handle)
   (error 'process-protocol:process-group-error
          :command command :process handle :message message))
@@ -470,29 +302,16 @@ finalizer closes the job handle. Elsewhere, or when that fails: HANDLE as is."
           (member input '(t :interactive)))
      (%group-error command ":process-group t needs a non-inherited :input (SBCL keeps a child that shares the terminal's stdin in the parent's group)"))))
 
-(defun %info-pid (info)
-  "INFO's process id. ABCL: Process.pid() (Java 9+); UIOP's PROCESS-INFO-PID
-goes through ABCL's SYS:PROCESS-PID, which reads a private field by
-reflection and fails on Java 17+ (InaccessibleObjectException) unless the
-JVM runs with --add-opens java.base/java.lang=ALL-UNNAMED."
-  #+abcl
-  (let ((process (slot-value info 'uiop/launch-program::process)))
-    (or (ignore-errors (java:jcall "pid" (sys::process-jprocess process)))
-        (uiop:process-info-pid info)))
-  #-abcl
-  (uiop:process-info-pid info))
-
 (defun %make-handle (command info process-group)
   "A handle for INFO. With PROCESS-GROUP on Unix, verify the child leads its group."
   (let* ((pid (%info-pid info))
          (handle (make-instance 'uiop-process-handle
                                 :command command :info info :pid pid
                                 :process-group (and process-group t))))
-    #+(and sbcl (not (or win32 windows)))
-    (when process-group
-      (let ((pgid (if pid (%getpgid pid) -1)))
+    (when (and process-group (not (process-protocol:windows-p)))
+      (let ((pgid (if pid (%process-group-id pid) -1)))
         ;; -1: already gone (ESRCH); nothing escaped the group then.
-        (unless (or (= pgid -1) (eql pgid pid))
+        (unless (or (eql pgid -1) (eql pgid pid))
           (%kill-child handle t)
           (uiop:wait-process info)
           (%group-error command (format nil "the child (pid ~a) is in process group ~a, not its own"
@@ -520,85 +339,29 @@ JVM runs with --add-opens java.base/java.lang=ALL-UNNAMED."
 ;;; and restores them after CreateProcess, under one lock. Console handles
 ;;; are left alone.
 
-(defun %std-spec-inherited-p (spec)
-  "True when SPEC (an :input / :output / :error-output argument) hands the
-child this image's own standard stream."
-  (or (eq spec t) (eq spec :interactive)))
-
-#+(and sbcl (or win32 windows))
-(progn
-  (defvar *std-handle-guard* (stack-concurrency:make-recursive-lock :name "process-backend-uiop std handles"))
-
-  (defconstant +handle-flag-inherit+ 1)
-
-  (defun %std-handle (which)
-    "GetStdHandle for WHICH (0 stdin, 1 stdout, 2 stderr) → its address, or NIL."
-    (let* ((id (ecase which (0 #xFFFFFFF6) (1 #xFFFFFFF5) (2 #xFFFFFFF4)))
-           (sap (sb-alien:alien-funcall
-                 (sb-alien:extern-alien "GetStdHandle"
-                                        (function sb-alien:system-area-pointer
-                                                  (sb-alien:unsigned 32)))
-                 id))
-           (n (sb-sys:sap-int sap)))
-      (and (/= n 0) (/= n (ldb (byte 64 0) -1)) (/= n (ldb (byte 32 0) -1)) n)))
-
-  (defun %file-type (handle)
-    "GetFileType: 1 disk, 2 character (console), 3 pipe, 0 unknown."
-    (sb-alien:alien-funcall
-     (sb-alien:extern-alien "GetFileType"
-                            (function (sb-alien:unsigned 32) sb-alien:system-area-pointer))
-     (sb-sys:int-sap handle)))
-
-  (defun %inheritable-p (handle)
-    (sb-alien:with-alien ((flags (sb-alien:unsigned 32) 0))
-      (and (/= 0 (sb-alien:alien-funcall
-                  (sb-alien:extern-alien "GetHandleInformation"
-                                         (function sb-alien:int sb-alien:system-area-pointer
-                                                   (* (sb-alien:unsigned 32))))
-                  (sb-sys:int-sap handle) (sb-alien:addr flags)))
-           (logtest flags +handle-flag-inherit+))))
-
-  (defun %set-inheritable (handle inheritable)
-    "SetHandleInformation HANDLE_FLAG_INHERIT. → true on success."
-    (/= 0 (sb-alien:alien-funcall
-           (sb-alien:extern-alien "SetHandleInformation"
-                                  (function sb-alien:int sb-alien:system-area-pointer
-                                            (sb-alien:unsigned 32) (sb-alien:unsigned 32)))
-           (sb-sys:int-sap handle) +handle-flag-inherit+
-           (if inheritable +handle-flag-inherit+ 0)))))
-
-(defun %call-with-private-std-handles (specs thunk)
-  "Call THUNK (it starts one child). SPECS: the child's :input, :output and
-:error-output arguments. Windows (SBCL): this image's standard handles that
-the child does not take (see above) are not inheritable while THUNK runs.
-Elsewhere: just THUNK."
-  (declare (ignorable specs))
-  #+(and sbcl (or win32 windows))
-  (if (some #'streamp specs)
-      (funcall thunk)
-      (stack-concurrency:with-lock (*std-handle-guard*)
-        (let* ((handles (loop for i below 3 collect (%std-handle i)))
-               (kept (loop for h in handles for spec in specs
-                           when (and h (%std-spec-inherited-p spec)) collect h))
-               (cleared '()))
-          (unwind-protect
-               (progn
-                 (dolist (h handles)
-                   (when (and h
-                              (not (member h kept))
-                              (not (member h cleared))
-                              (member (%file-type h) '(1 3))
-                              (%inheritable-p h)
-                              (%set-inheritable h nil))
-                     (push h cleared)))
-                 (funcall thunk))
-            (dolist (h cleared)
-              (%set-inheritable h t))))))
-  #-(and sbcl (or win32 windows))
-  (funcall thunk))
-
 (defmacro with-private-std-handles ((&rest specs) &body body)
   `(%call-with-private-std-handles (list ,@specs) (lambda () ,@body)))
+
+(defun %call-on-target (handle tree what report child-fn group-fn)
+  "Call CHILD-FN (TREE NIL) or GROUP-FN (TREE T, HANDLE launched with
+:PROCESS-GROUP T). TREE T on another handle signals PROCESS-GROUP-ERROR with a
+CONTINUE restart (REPORT) that calls CHILD-FN. WHAT names the operation."
+  (cond
+    ((not tree) (funcall child-fn))
+    ((handle-process-group-p handle) (funcall group-fn))
+    (t
+     (restart-case
+         (error 'process-protocol:process-group-error
+                :command (handle-command handle) :process handle
+                :message (format nil "~A :tree t needs a handle launched with :process-group t"
+                                 what))
+       (continue ()
+         :report (lambda (s) (write-string report s))
+         (funcall child-fn))))))
+
+(defconstant +sigterm+ 15)
+
+(defconstant +sigkill+ 9)
 
 (defun %kill-child (handle force)
   (uiop:terminate-process (handle-info handle) :urgent force))
@@ -609,11 +372,20 @@ belong to another process (#40). Checking reaps a child that has exited."
   (unless (process-protocol:process-exit-code handle)
     (%kill-child handle force)))
 
+(defun %group-id-reused-p (pgid)
+  "True when a live process has pid PGID and leads its own group. Our leader is
+reaped, so that process is new and the group id is no longer ours (#46)."
+  (eql (%process-group-id pgid) pgid))
+
 (defun %group-may-signal-p (handle)
   "True when HANDLE's process group id still belongs to its launch: the child
-is not reaped yet, or the group had members when it was reaped (#40)."
-  (or (null (process-protocol:process-exit-code handle))
-      (handle-group-alive% handle)))
+is not reaped yet, or the group had members when it was reaped (#40) and no
+new process leads a group with that id (#46). Once false it stays false."
+  (cond ((null (process-protocol:process-exit-code handle)) t)
+        ((not (handle-group-alive% handle)) nil)
+        ((%group-id-reused-p (handle-pid handle))
+         (setf (handle-group-alive% handle) nil))
+        (t t)))
 
 (defun %kill-tree (handle force)
   "Signal HANDLE's whole tree. HANDLE was launched with :PROCESS-GROUP T."
@@ -622,20 +394,17 @@ is not reaped yet, or the group had members when it was reaped (#40)."
       ((null pid) (%kill-live-child handle force))
       ((and (process-protocol:windows-p) (handle-job handle))
        ;; The job outlives the child while any descendant runs.
-       #+(and sbcl (or win32 windows)) (%end-job (handle-job handle)))
+       (%end-handle-job handle))
       ((process-protocol:windows-p)
        ;; Parent pids are walked now: only while the child runs is its pid ours.
        (when (uiop:process-alive-p (handle-info handle))
          (uiop:run-program (list "taskkill" "/T" "/F" "/PID" (princ-to-string pid))
                            :output nil :error-output nil :ignore-error-status t)))
-      (t
-       #+(and sbcl (not (or win32 windows)))
-       ;; The group outlives its leader while any member runs. Once reaped with
-       ;; no member left, the id is no longer ours (#40).
-       (when (%group-may-signal-p handle)
-         (%killpg pid (if force 9 15)))
-       #-(and sbcl (not (or win32 windows)))
-       (%kill-live-child handle force)))))
+      ((%group-signal-supported-p)
+       ;; The group outlives its leader while any member runs; the same
+       ;; reaped-group guards as an explicit signal (#40, #46).
+       (%signal-group handle (if force +sigkill+ +sigterm+)))
+      (t (%kill-live-child handle force)))))
 
 ;;; Explicit child signals (process-protocol 0.13.0, #42)
 ;;;
@@ -647,67 +416,41 @@ is not reaped yet, or the group had members when it was reaped (#40)."
 ;;; console process group, so Windows signals PROCESS-NOT-SUPPORTED rather
 ;;; than falling back to termination.
 
-(defun %signal-delivery-supported-p ()
-  #+(and (or sbcl ecl ccl) (not (or win32 windows))) t
-  #-(and (or sbcl ecl ccl) (not (or win32 windows))) nil)
-
-(defun %group-signal-supported-p ()
-  #+(and sbcl (not (or win32 windows))) t
-  #-(and sbcl (not (or win32 windows))) nil)
-
-#+(and sbcl (not (or win32 windows)))
-(defun %send-pid-signal (pid signum)
-  "kill(2) PID with SIGNUM. A gone child (ESRCH) is not an error."
-  (sb-alien:alien-funcall
-   (sb-alien:extern-alien "kill" (function sb-alien:int sb-alien:int sb-alien:int))
-   pid signum))
-
-#+(and ecl (not (or win32 windows)))
-(defun %send-pid-signal (pid signum)
-  "Send SIGNUM to PID with ECL's killpid. A gone child (ESRCH) is not an error."
-  (si:killpid pid signum))
-
-#+(and ccl (not (or win32 windows)))
-(defun %send-pid-signal (pid signum)
-  "kill(2) PID with SIGNUM. A gone child (ESRCH) is not an error."
-  (ccl:external-call "kill" :int pid :int signum :int))
-
-#-(and (or sbcl ecl ccl) (not (or win32 windows)))
-(defun %send-pid-signal (pid signum)
-  (declare (ignore pid signum))
-  (error 'process-protocol:process-not-supported
-         :message "child signal delivery is unsupported on this platform"))
-
-#+(and sbcl (not (or win32 windows)))
-(defun %send-group-signal (pid signum)
-  "killpg(2) PID's process group with SIGNUM. A gone group (ESRCH) is not an error."
-  (%killpg pid signum))
-
-#-(and sbcl (not (or win32 windows)))
-(defun %send-group-signal (pid signum)
-  (declare (ignore pid signum))
-  (error 'process-protocol:process-not-supported
-         :message "process-group signal delivery is unsupported on this platform"))
-
 (defun %require-signal-support ()
   (unless (%signal-delivery-supported-p)
     (error 'process-protocol:process-not-supported
            :message "child signal delivery is unsupported on this platform")))
 
+(defun %check-signal-status (handle signum target status)
+  "Signal PROCESS-SIGNAL-ERROR for a failed delivery STATUS (%KILL-STATUS) other
+than :GONE, with a CONTINUE restart that returns without sending (#46)."
+  (when (and status (not (eq status :gone)))
+    (restart-case
+        (error 'process-protocol:process-signal-error
+               :signum signum :command (handle-command handle)
+               :message (format nil "~A of signal ~D failed~@[ (errno ~D)~]"
+                                target signum (and (integerp status) status)))
+      (continue ()
+        :report "Return without sending the signal."
+        nil)))
+  status)
+
 (defun %signal-live-child (handle signum)
   "Send SIGNUM to HANDLE's direct child unless it was reaped: after the reap its
-pid may belong to another process (#40). Checking reaps an exited child."
+pid may belong to another process (#40). Checking reaps an exited child.
+A failed kill(2) other than ESRCH signals PROCESS-SIGNAL-ERROR (#46)."
   (%require-signal-support)
   (unless (process-protocol:process-exit-code handle)
     (let ((pid (handle-pid handle)))
       (unless (typep pid '(integer 1))
         (error 'process-protocol:process-not-supported
                :message "child signal delivery needs a known child pid"))
-      (%send-pid-signal pid signum))))
+      (%check-signal-status handle signum "kill(2)" (%send-pid-signal pid signum)))))
 
 (defun %signal-group (handle signum)
   "Send SIGNUM to HANDLE's process group. HANDLE was launched with
-:PROCESS-GROUP T; the group lifetime check matches PROCESS-KILL (#40)."
+:PROCESS-GROUP T; the group lifetime check matches PROCESS-KILL (#40).
+A failed killpg(2) other than ESRCH signals PROCESS-SIGNAL-ERROR (#46)."
   (unless (%group-signal-supported-p)
     (error 'process-protocol:process-not-supported
            :message "process-group signal delivery is unsupported on this platform"))
@@ -715,39 +458,21 @@ pid may belong to another process (#40). Checking reaps an exited child."
     (if (null pid)
         (%signal-live-child handle signum)
         (when (%group-may-signal-p handle)
-          (%send-group-signal pid signum)))))
+          (when (eq :gone (%check-signal-status handle signum "killpg(2)"
+                                                (%send-group-signal pid signum)))
+            ;; Empty now: once the leader is reaped the id may be reused.
+            (when (process-protocol:process-exit-code handle)
+              (setf (handle-group-alive% handle) nil)))))))
 
 (defmethod process-protocol:process-send-signal
     ((handle uiop-process-handle) signum &key tree)
   (check-type signum integer)
-  (if tree
-      (if (handle-process-group-p handle)
-          (%signal-group handle signum)
-          (restart-case
-              (error 'process-protocol:process-group-error
-                     :command (handle-command handle) :process handle
-                     :message "signal :tree t needs a handle launched with :process-group t")
-            (continue ()
-              :report "Send the signal to the direct child only."
-              (%signal-live-child handle signum))))
-      (%signal-live-child handle signum))
+  (%call-on-target handle tree "signal" "Send the signal to the direct child only."
+                   (lambda () (%signal-live-child handle signum))
+                   (lambda () (%signal-group handle signum)))
   t)
 
 ;;; Files
-
-(defun %restrict-file (path)
-  "Unix: make PATH readable and writable by its owner only (0600), before anything
-is written to it (process-protocol#29). Elsewhere: nothing (the temp directory
-is the user's own)."
-  (when (uiop:os-unix-p)
-    #+sbcl
-    (sb-alien:alien-funcall
-     (sb-alien:extern-alien "chmod" (function sb-alien:int sb-alien:c-string sb-alien:unsigned-int))
-     (uiop:native-namestring path) #o600)
-    #-sbcl
-    (uiop:run-program (list "chmod" "600" (uiop:native-namestring path))
-                      :ignore-error-status t))
-  path)
 
 (defun %temp-file (prefix)
   (%restrict-file (uiop:with-temporary-file (:pathname p :prefix prefix :keep t)
@@ -759,20 +484,32 @@ is the user's own)."
     (write-sequence octets s))
   path)
 
-(defun %read-octets (path)
-  (with-open-file (s path :element-type '(unsigned-byte 8))
-    (let* ((v (make-array (file-length s) :element-type '(unsigned-byte 8)))
-           (n (read-sequence v s)))
-      (if (= n (length v)) v (subseq v 0 n)))))
+(defun %read-stream-octets (stream &optional limit)
+  "Read binary STREAM to EOF, or until LIMIT octets (NIL: no limit).
+→ (values octets truncated-p)."
+  (let ((chunks '())
+        (total 0)
+        (truncated nil))
+    (loop (let ((size (if limit (min 65536 (- limit total)) 65536)))
+            (when (zerop size)
+              ;; At the cap: one more byte tells a cut from an exact fit.
+              (setf truncated (and (read-byte stream nil nil) t))
+              (return))
+            (let* ((buf (make-array size :element-type '(unsigned-byte 8)))
+                   (n (read-sequence buf stream)))
+              (when (zerop n) (return))
+              (push (if (= n size) buf (subseq buf 0 n)) chunks)
+              (incf total n))))
+    (let ((out (make-array total :element-type '(unsigned-byte 8)))
+          (start 0))
+      (dolist (chunk (nreverse chunks))
+        (replace out chunk :start1 start)
+        (incf start (length chunk)))
+      (values out truncated))))
 
 (defun %stream-octets (stream encoding)
   (if (subtypep (stream-element-type stream) '(unsigned-byte 8))
-      (let ((out (make-array 0 :element-type '(unsigned-byte 8) :adjustable t :fill-pointer 0))
-            (buf (make-array 65536 :element-type '(unsigned-byte 8))))
-        (loop for n = (read-sequence buf stream)
-              while (plusp n)
-              do (loop for i below n do (vector-push-extend (aref buf i) out)))
-        (coerce out '(simple-array (unsigned-byte 8) (*))))
+      (values (%read-stream-octets stream))
       (encoding-protocol:encode-to-octets (uiop:slurp-stream-string stream) :encoding encoding)))
 
 (defun %input-octets (input encoding)
@@ -784,93 +521,33 @@ T / :INTERACTIVE) as is."
     (stream (%stream-octets input encoding))
     (t input)))
 
-(defun %input-file (octets temps)
-  "OCTETS (from %INPUT-OCTETS) as a UIOP :INPUT argument: octets go through a 0600
-temp file (pushed on the TEMPS cell) so nothing is decoded; anything else as is."
-  (if (typep octets 'octets)
-      (let ((p (%temp-file "process-in")))
-        (push p (car temps))
-        (%write-octets octets p))
-      octets))
-
-#+(and sbcl (not (or win32 windows)))
-(progn
-  (sb-alien:define-alien-type nil
-      (sb-alien:struct %pollfd
-                       (fd sb-alien:int)
-                       (events sb-alien:short)
-                       (revents sb-alien:short)))
-
-  (defconstant +pollout+ 4)
-  (defconstant +poll-closed+ (logior 8 16 32)
-    "POLLERR | POLLHUP | POLLNVAL (the same on Linux and macOS).")
-  (defconstant +feed-chunk+ 512
-    "PIPE_BUF on macOS (Linux: 4096). After POLLOUT a write this small does not block.")
-
-  (defun %poll-out (fd ms)
-    "poll(2) FD for writing up to MS milliseconds. → revents (0: not yet)."
-    (sb-alien:with-alien ((p (sb-alien:struct %pollfd)))
-      (setf (sb-alien:slot p 'fd) fd
-            (sb-alien:slot p 'events) +pollout+
-            (sb-alien:slot p 'revents) 0)
-      (let ((r (sb-alien:alien-funcall
-                (sb-alien:extern-alien "poll" (function sb-alien:int (* (sb-alien:struct %pollfd))
-                                                        sb-alien:unsigned-long sb-alien:int))
-                (sb-alien:addr p) 1 ms)))
-        (cond ((plusp r) (sb-alien:slot p 'revents))
-              ((zerop r) 0)
-              ((= (sb-alien:get-errno) sb-unix:eintr) 0)
-              (t +poll-closed+)))))
-
-  (defun %feed-fd (fd octets stop)
-    "Write OCTETS to FD (blocking pipe) in chunks that cannot block, polling 100 ms
-at a time, until done, the reader is gone (POLLERR / POLLHUP / EPIPE) or STOP's
-car is true (process-backend-uiop: a feed outlived its run on Linux CI)."
-    (let ((start 0) (end (length octets)))
-      (sb-sys:with-pinned-objects (octets)
-        (loop while (and (< start end) (not (car stop)))
-              do (let ((revents (%poll-out fd 100)))
-                   (cond ((logtest revents +poll-closed+) (return))
-                         ((logtest revents +pollout+)
-                          (multiple-value-bind (n errno)
-                              (sb-unix:unix-write fd (sb-sys:vector-sap octets) start
-                                                  (min +feed-chunk+ (- end start)))
-                            (cond (n (incf start n))
-                                  ((or (eql errno sb-unix:eintr) (eql errno sb-unix:eagain)))
-                                  (t (return))))))))))))
-
 (defun %start-feed (stream octets)
   "Start writing OCTETS to STREAM (the child's stdin pipe) in a thread that closes
 STREAM when it ends; only that thread closes it. A child that stops reading or
-exits ends the thread. → a feed for %STOP-FEED."
-  (let ((stop (list nil)))
-    (list (stack-concurrency:make-thread
+exits ends the thread. → a FEED for %STOP-FEED."
+  (let ((feed (%new-feed)))
+    (setf (feed-thread feed)
+          (stack-concurrency:make-thread
            (lambda ()
              (unwind-protect
-                  (handler-case
-                      #+(and sbcl (not (or win32 windows)))
-                    (progn (finish-output stream)
-                      (%feed-fd (sb-sys:fd-stream-fd stream) octets stop))
-                    #-(and sbcl (not (or win32 windows)))
-                    (write-sequence octets stream)
+                  (handler-case (%feed-stream stream octets feed)
                     (error () nil))
                (handler-case (close stream) ; flushes what WRITE-SEQUENCE buffered
                  (error () (ignore-errors (close stream :abort t))))))
-           :name "process-backend-uiop feed")
-          stop)))
+           :name "process-backend-uiop feed"))
+    feed))
 
 (defun %stop-feed (feed stream)
-  "End FEED (%START-FEED; NIL: nothing) once the child is gone. SBCL on Unix: the
-thread sees the stop flag within 100 ms and closes STREAM itself, so no fd is
-closed under a running write (and reused by another pipe). Elsewhere a feed still
-blocked (a descendant holds stdin open and does not read) has its pipe closed
-under it."
-  (declare (ignorable stream))
+  "End FEED (%START-FEED; NIL: nothing) once the child is gone. When the feed
+stops itself (SBCL on Unix), the thread sees the stop flag within 100 ms and
+closes STREAM itself, so no fd is closed under a running write (and reused by
+another pipe). Elsewhere a feed still blocked (a descendant holds stdin open
+and does not read) has its pipe closed under it."
   (when feed
-    (destructuring-bind (thread stop) feed
-      (setf (car stop) t)
-      #-(and sbcl (not (or win32 windows)))
-      (when (stack-concurrency:thread-alive-p thread)
+    (let ((thread (feed-thread feed)))
+      (setf (feed-stop feed) t)
+      (when (and (not (%feed-stops-itself-p))
+                 (stack-concurrency:thread-alive-p thread))
         (ignore-errors (close stream :abort t)))
       (ignore-errors (stack-concurrency:join-thread thread :timeout 5)))))
 
@@ -939,26 +616,7 @@ cut is dropped."
 → (values octets truncated-p), or the error that stopped the read. Closing at the
 limit gives the child SIGPIPE / EPIPE on its next write."
   (handler-case
-      (unwind-protect
-           (let ((chunks '())
-                 (total 0)
-                 (truncated nil))
-             (loop (let* ((size (if limit (min 65536 (- limit total)) 65536)))
-                     (when (zerop size)
-                       ;; At the cap: one more byte tells a cut from an exact fit.
-                       (setf truncated (and (read-byte stream nil nil) t))
-                       (return))
-                     (let* ((buf (make-array size :element-type '(unsigned-byte 8)))
-                            (n (read-sequence buf stream)))
-                       (when (zerop n) (return))
-                       (push (if (= n (length buf)) buf (subseq buf 0 n)) chunks)
-                       (incf total n))))
-             (let ((out (make-array total :element-type '(unsigned-byte 8)))
-                   (start 0))
-               (dolist (chunk (nreverse chunks))
-                 (replace out chunk :start1 start)
-                 (incf start (length chunk)))
-               (values out truncated)))
+      (unwind-protect (%read-stream-octets stream limit)
         (ignore-errors (close stream :abort t)))
     (error (c) c)))
 
@@ -968,27 +626,46 @@ limit gives the child SIGPIPE / EPIPE on its next write."
     (stack-concurrency:make-thread (lambda () (%drain-octets stream limit))
                                    :name "process-backend-uiop drain")))
 
+(defstruct (deadline (:constructor %new-deadline (timeout)))
+  "One timeout shared by every wait of one call; CONTINUE moves its expiry."
+  (timeout 0 :type real)
+  (expiry 0 :type integer))
+
+(defun %extend-deadline (deadline)
+  "Set DEADLINE's expiry to its timeout from now. → DEADLINE."
+  (setf (deadline-expiry deadline)
+        (+ (get-internal-real-time)
+           (ceiling (* (deadline-timeout deadline) internal-time-units-per-second))))
+  deadline)
+
 (defun %make-deadline (timeout)
-  "A deadline cell for TIMEOUT seconds from now, or NIL for no timeout. Shared
-by every wait of one call; CONTINUE moves it."
-  (when timeout
-    (list timeout (+ (get-internal-real-time)
-                     (ceiling (* timeout internal-time-units-per-second))))))
+  "A deadline TIMEOUT seconds from now, or NIL for no timeout."
+  (when timeout (%extend-deadline (%new-deadline timeout))))
 
 (defun %deadline-passed-p (deadline)
-  (>= (get-internal-real-time) (second deadline)))
+  (>= (get-internal-real-time) (deadline-expiry deadline)))
+
+(defun %poll-until (predicate &optional deadline)
+  "Call PREDICATE until it returns true (→ that value) or DEADLINE (NIL: none)
+passes (→ NIL), sleeping 1 ms at first, doubled up to 50 ms."
+  (let ((pause 0.001))
+    (loop
+      (let ((value (funcall predicate)))
+        (when value (return value)))
+      (when (and deadline (%deadline-passed-p deadline))
+        (return nil))
+      (sleep pause)
+      (setf pause (min 0.05 (* pause 2))))))
 
 (defun %signal-timeout (handle deadline what)
   "PROCESS-TIMEOUT-ERROR for HANDLE. CONTINUE gives DEADLINE another timeout from now."
-  (let ((timeout (first deadline)))
+  (let ((timeout (deadline-timeout deadline)))
     (restart-case
         (error 'process-protocol:process-timeout-error
                :command (handle-command handle) :timeout timeout :process handle)
       (continue ()
         :report (lambda (s) (format s "Wait another ~a seconds for ~a." timeout what))
-        (setf (second deadline)
-              (+ (get-internal-real-time)
-                 (ceiling (* timeout internal-time-units-per-second))))
+        (%extend-deadline deadline)
         nil))))
 
 (defun %drain-done-p (thread)
@@ -1007,14 +684,9 @@ child wait; on expiry PROCESS-TIMEOUT-ERROR + CONTINUE. → (values octets trunc
                    (if (null deadline)
                        (stack-concurrency:join-thread thread)
                        (loop
-                         (let ((pause 0.001))
-                           (loop until (or (%drain-done-p thread)
-                                           (%deadline-passed-p deadline))
-                                 do (sleep pause)
-                                    (setf pause (min 0.05 (* pause 2))))
-                           (when (%drain-done-p thread)
-                             (return (stack-concurrency:join-thread thread)))
-                           (%signal-timeout handle deadline "the output")))))
+                         (when (%poll-until (lambda () (%drain-done-p thread)) deadline)
+                           (return (stack-concurrency:join-thread thread)))
+                         (%signal-timeout handle deadline "the output"))))
                 (stack-concurrency:thread-failed (c)
                   (%wrap command "cannot read output" c)))))
         (typecase (first result)
@@ -1039,10 +711,10 @@ an empty group's id may be reused, so a later tree kill must not signal it (#40)
   (flet ((reap ()
            (or (handle-exit-code% handle)
                (let ((code (uiop:wait-process (handle-info handle))))
-                 #+(and sbcl (not (or win32 windows)))
-                 (when (and (handle-process-group-p handle) (handle-pid handle))
+                 (when (and (handle-process-group-p handle) (handle-pid handle)
+                            (not (process-protocol:windows-p)))
                    (setf (handle-group-alive% handle)
-                         (zerop (%killpg (handle-pid handle) 0))))
+                         (%group-has-members-p (handle-pid handle))))
                  (setf (handle-exit-code% handle) code)))))
     (stack-concurrency:with-lock ((handle-reap-lock handle)) (reap))))
 
@@ -1063,16 +735,16 @@ octets. File capture has no pipe to close at the limit (compute-protocol#15)."
 still running. OVER-LIMIT (NIL or a function): when it returns true the child
 (its tree with :PROCESS-GROUP T) is killed, as a closed pipe would stop it."
   (let ((info (handle-info handle))
-        (pause 0.001))
-    (loop
-      (unless (uiop:process-alive-p info)
-        (return (%reap handle)))
-      (when (and over-limit (funcall over-limit))
-        (return (%kill-and-reap handle)))
-      (when (and deadline (%deadline-passed-p deadline))
-        (return nil))
-      (sleep pause)
-      (setf pause (min 0.05 (* pause 2))))))
+        (code nil))
+    (when (%poll-until (lambda ()
+                         (cond ((not (uiop:process-alive-p info))
+                                (setf code (%reap handle))
+                                t)
+                               ((and over-limit (funcall over-limit))
+                                (setf code (%kill-and-reap handle))
+                                t)))
+                       deadline)
+      code)))
 
 (defun %wait (handle deadline &optional over-limit)
   "Exit code of HANDLE. With DEADLINE (%MAKE-DEADLINE), PROCESS-TIMEOUT-ERROR +
@@ -1111,15 +783,6 @@ CONTINUE each time it passes. OVER-LIMIT: see %WAIT-UNTIL."
 (defparameter *chdir-retries* 3
   "Extra launch attempts after a failed child chdir.")
 
-(defun %chdir-efault-p (condition)
-  "True when CONDITION is SBCL run-program's child chdir failure with EFAULT."
-  #+sbcl (and (typep condition 'simple-error)
-              (equal (simple-condition-format-control condition)
-                     "Couldn't change directory to ~S: ~A")
-              (equal (second (simple-condition-format-arguments condition))
-                     (sb-int:strerror 14)))
-  #-sbcl (progn condition nil))
-
 (defun %call-with-chdir-retry (directory thunk)
   "Call THUNK (it launches one child in DIRECTORY); retry a child chdir that
 failed with EFAULT, with a warning each time."
@@ -1141,6 +804,20 @@ failed with EFAULT, with a warning each time."
 (defmacro with-chdir-retry ((directory) &body body)
   `(%call-with-chdir-retry ,directory (lambda () ,@body)))
 
+(defun %launch (command cmd in out err directory env-keys &rest keys)
+  "Start CMD (from %COMMAND-AND-ENV) with stdin IN, stdout OUT and stderr ERR in
+DIRECTORY. KEYS: more UIOP:LAUNCH-PROGRAM arguments. → the process-info.
+A launch error is wrapped as PROCESS-ERROR naming COMMAND."
+  (handler-case
+      (with-chdir-retry (directory)
+        (with-private-std-handles (in out err)
+          (apply #'uiop:launch-program cmd
+                 :input in :output out :error-output err
+                 (append keys
+                         (when directory (list :directory directory))
+                         env-keys))))
+    (error (c) (%wrap command "cannot run program" c))))
+
 (defmethod process-protocol:backend-run
     ((backend uiop-process-backend) command
      &key input (output :octets) (error-output :octets error-output-p) (error nil error-p)
@@ -1157,7 +834,7 @@ failed with EFAULT, with a warning each time."
                          (error-p (process-protocol:normalize-capture error :error))
                          (t :octets)))
          (pipes (%pipe-capture-p))
-         (temps (list '()))
+         (temps '())
          (handle nil)
          (feed nil)
          (feed-stream nil)
@@ -1168,25 +845,21 @@ failed with EFAULT, with a warning each time."
                   ;; With pipes, octets go to stdin through a pipe: no file
                   ;; holds them (process-protocol#29).
                   (fed (and pipes (typep octets 'octets)))
-                  (in (if fed :stream (%input-file octets temps)))
+                  (in (cond (fed :stream)
+                            ;; Octets go through a 0600 temp file, so nothing is decoded.
+                            ((typep octets 'octets)
+                             (let ((path (%temp-file "process-in")))
+                               (push path temps)
+                               (%write-octets octets path)))
+                            (t octets)))
                   (out-file (when (and out-kind (not pipes))
-                              (car (push (%temp-file "process-out") (car temps)))))
+                              (car (push (%temp-file "process-out") temps))))
                   (err-file (when (and err-kind (not pipes))
-                              (car (push (%temp-file "process-err") (car temps)))))
+                              (car (push (%temp-file "process-err") temps))))
                   (info (let ((out-spec (if (and pipes out-kind) :stream out-file))
                               (err-spec (if (and pipes err-kind) :stream err-file)))
-                          (handler-case
-                              (with-chdir-retry (directory)
-                                (with-private-std-handles (in out-spec err-spec)
-                                  (apply #'uiop:launch-program cmd
-                                         :input in
-                                         :output out-spec
-                                         :error-output err-spec
-                                         (append (when pipes
-                                                   (list :element-type '(unsigned-byte 8)))
-                                                 (when directory (list :directory directory))
-                                                 env-keys))))
-                            (error (c) (%wrap command "cannot run program" c)))))
+                          (apply #'%launch command cmd in out-spec err-spec directory env-keys
+                                 (when pipes (list :element-type '(unsigned-byte 8))))))
                   ;; Drain before anything can block: a full pipe stalls the child.
                   (out-drain (when pipes (%start-drain (uiop:process-info-output info)
                                                        output-limit)))
@@ -1222,7 +895,7 @@ failed with EFAULT, with a warning each time."
         (when (and handle (not finished))
           (%kill-and-reap handle))
         (%stop-feed feed feed-stream)
-        (mapc #'uiop:delete-file-if-exists (car temps))))))
+        (mapc #'uiop:delete-file-if-exists temps)))))
 
 (defmethod process-protocol:backend-launch
     ((backend uiop-process-backend) command
@@ -1235,21 +908,9 @@ failed with EFAULT, with a warning each time."
     (multiple-value-bind (cmd env-keys) (%command-and-env command shell env env-mode directory)
       (%make-handle
        command
-       (handler-case
-           (let ((in (or input :stream))
-                 (out (or output :stream))
-                 (err (or error-output :stream)))
-             (with-chdir-retry (directory)
-               (with-private-std-handles (in out err)
-                 (apply #'uiop:launch-program cmd
-                        :input in
-                        :output out
-                        :error-output err
-                        :element-type element-type
-                        :external-format external-format
-                        (append (when directory (list :directory directory))
-                                env-keys)))))
-         (error (c) (%wrap command "cannot run program" c)))
+       (%launch command cmd (or input :stream) (or output :stream) (or error-output :stream)
+                directory env-keys
+                :element-type element-type :external-format external-format)
        process-group))))
 
 (defmethod process-protocol:process-wait ((handle uiop-process-handle) &key timeout)
@@ -1258,17 +919,9 @@ failed with EFAULT, with a warning each time."
       (%wait handle (%make-deadline timeout))))
 
 (defmethod process-protocol:process-kill ((handle uiop-process-handle) &key force tree)
-  (cond
-    ((not tree) (%kill-live-child handle force))
-    ((handle-process-group-p handle) (%kill-tree handle force))
-    (t
-     (restart-case
-         (error 'process-protocol:process-group-error
-                :command (handle-command handle) :process handle
-                :message "kill :tree t needs a handle launched with :process-group t")
-       (continue ()
-         :report "Kill the direct child only."
-         (%kill-live-child handle force)))))
+  (%call-on-target handle tree "kill" "Kill the direct child only."
+                   (lambda () (%kill-live-child handle force))
+                   (lambda () (%kill-tree handle force)))
   t)
 
 (defmethod process-protocol:process-pid ((handle uiop-process-handle))

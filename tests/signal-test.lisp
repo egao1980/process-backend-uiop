@@ -152,17 +152,39 @@
           (reap h))))))
 
 (deftest signal-after-wait-signals-nothing
+  ;; 999 is no signal: kill(2) would fail with EINVAL, so T shows nothing was sent.
   (with-signal-delivery
     (let ((h (process-protocol:launch '("sh" "-c" "exit 0"))))
       (ok (zerop (process-protocol:wait h :timeout 10)))
-      (ok (eq t (process-protocol:kill h :signal :int))))))
+      (ok (eq t (process-protocol:kill h :signal :int)))
+      (ok (eq t (process-protocol:process-send-signal h 999))))))
 
 (deftest signal-tree-after-reap-signals-nothing
   (with-signal-delivery
     (with-tree-kill ("sh")
       (let ((h (process-protocol:launch '("sh" "-c" "exit 0") :process-group t)))
         (ok (zerop (process-protocol:wait h :timeout 10)))
-        (ok (eq t (process-protocol:kill h :signal :int :tree t)))))))
+        (ok (eq t (process-protocol:kill h :signal :int :tree t)))
+        (ok (eq t (process-protocol:process-send-signal h 999 :tree t)))))))
+
+(deftest signal-failure-signals-process-signal-error
+  ;; #46: a failed kill(2) / killpg(2) other than ESRCH is an error, with CONTINUE.
+  (with-signal-delivery
+    (let* ((group (process-protocol:supports-p :process-group))
+           (h (process-protocol:launch '("sleep" "30") :process-group group)))
+      (unwind-protect
+           (progn
+             (ok (signals (process-protocol:process-send-signal h 999)
+                          'process-protocol:process-signal-error))
+             (ok (eq t (handler-bind ((process-protocol:process-signal-error #'continue))
+                         (process-protocol:process-send-signal h 999)))
+                 "CONTINUE returns T")
+             (when group
+               (ok (signals (process-protocol:process-send-signal h 999 :tree t)
+                            'process-protocol:process-signal-error)))
+             (ok (process-protocol:alive-p h) "the child still runs"))
+        (process-protocol:kill h :force t :tree group)
+        (reap h)))))
 
 (deftest windows-signal-delivery-unsupported
   (if (not (windows-p))

@@ -1,6 +1,6 @@
 # process-backend-uiop
 
-UIOP backend for [`process-protocol`](https://github.com/egao1980/process-protocol) (≥ 0.13.0; option semantics are documented there).
+UIOP backend for [`process-protocol`](https://github.com/egao1980/process-protocol) (≥ 0.14.0; option semantics are documented there).
 
 ```lisp
 (asdf:load-system "process-backend-uiop")
@@ -13,7 +13,7 @@ UIOP backend for [`process-protocol`](https://github.com/egao1980/process-protoc
 - **Closing stdin.** When UIOP supplies one two-way stream for both pipes, the handle exposes the two sides separately. Closing `(stack-process:stdin handle)` delivers EOF to the child while `(stack-process:stdout handle)` remains readable.
 
 - **`run`** feeds string, octet and stream input to stdin through a pipe and a writer thread on SBCL and CCL (elsewhere through a 0600 temp file, so no other user can read it: process-protocol#29), and captures stdout / stderr as bytes: output is exact (`:octets`, default) or decoded only when `:output :string` asks. Input strings are encoded with `:external-format` (`:utf-8`); octet input is written as is. On SBCL and CCL stdout and stderr are **pipes**, each drained by its own thread, so the child never sees a regular file it did not open (a sandboxed child may be denied `fstat` on one: macOS Seatbelt, where `cat` then fails — [compute-backend-seatbelt#2](https://github.com/egao1980/compute-backend-seatbelt/issues/2)). `run` returns once the child exited **and** both pipes reached EOF, so a background descendant that keeps stdout open keeps `run` waiting (as `$(…)` in a shell); `:timeout` is one deadline for the child and both pipes (`process-timeout-error`, `continue` moves it `:timeout` from now; leaving kills the child, its tree with `:process-group t`). Other implementations use temp files because UIOP does not reliably expose separate binary streams there.
-- **`:env`** is merged into the inherited environment (`sb-ext:posix-environ` on SBCL, `miser-sys:environment` on Miser, then `:environment`; Miser needs a UIOP port that passes `:environment`, 0.5.1). `:env-mode :replace` passes `:env` alone. Program lookup uses the parent's `PATH`. Other Unix Lisps get the same semantics through `/usr/bin/env [-i] [-u NAME] NAME=VALUE … cmd`; on Windows the other Lisps signal for `:env`: `process-error`.
+- **`:env`** is merged into the inherited environment (`sb-ext:posix-environ` on SBCL, `miser-sys:environment` on Miser, then `:environment`; Miser needs a UIOP port that passes `:environment`, 0.5.1). `:env-mode :replace` passes `:env` alone. A bare program name is looked up in the child's `PATH` (from `:env` / `:env-mode`; none: `/usr/bin:/bin`), 0.6.0 (#58). Other Unix Lisps get the same semantics through `/usr/bin/env [-i] [-u NAME] NAME=VALUE … cmd`; on Windows the other Lisps signal for `:env`: `process-error`.
 - **`launch :element-type :octets`** asks UIOP for `(unsigned-byte 8)` pipes. SBCL's pipes are bivalent: `read-byte` / `read-sequence` on octet vectors work, `stream-element-type` still says `character`.
 - **`:timeout`** polls the child. On expiry: `process-timeout-error` with a `continue` restart (wait another `:timeout`). `run` kills (`SIGKILL` / `TerminateProcess`) and reaps the child on any other exit; `wait` leaves it running.
 
@@ -22,13 +22,13 @@ UIOP backend for [`process-protocol`](https://github.com/egao1980/process-protoc
 - **`run :process-group t :timeout n`**: leaving `run` early (timeout, unwind) SIGKILLs the group / terminates the job (`taskkill /T` fallback), then reaps the child.
 - **`pid`**: `uiop:process-info-pid`, cached at launch. `supports-p`: `:pid` always, `:process-group` on SBCL and on Windows.
 
-OCI: `ghcr.io/egao1980/cl-systems/process-backend-uiop:0.5.1`
+OCI: `ghcr.io/egao1980/cl-systems/process-backend-uiop:0.6.0`
 
 - **`:output-limit`** (0.4.0): each drain thread keeps at most that many bytes, then closes its end of the pipe (the child gets SIGPIPE / EPIPE); file capture (ECL, ABCL, …) keeps the first bytes and kills the child once a file passes the limit. The fourth value of `run` lists the cut streams.
 - **`:shell t`** takes a string only; a list signals `process-error` (#39).
 - **Batch files on Windows** (`.bat`, `.cmd`): the line goes to `cmd.exe /e:ON /v:OFF /d /c` with every argument quoted for cmd (`"` doubled, `%` neutralised), as Rust std does since CVE-2024-24576; an argument holding NUL, CR or LF signals `process-error` (#40).
 - **`kill` after the child was reaped** signals nothing: its pid may belong to another process. `kill :tree t` then signals the group only if it still had members at the reap (#40).
-- **`kill :signal` / `process-send-signal`** (0.5.0, process-protocol 0.13.0): Unix SBCL, ECL and CCL send the numeric signal to the direct child, skipping a child already reaped (#40 lifetime check). SBCL Unix with `:tree t` sends to the launch-time process group, even after the leader exited, using the same group-lifetime check; a handle launched without `:process-group t` signals `process-group-error` with a `continue` restart that sends the same signal to the direct child only. An explicit signal never falls back to termination. Windows: UIOP / SBCL cannot launch a child in a new console process group yet, so signal delivery signals `process-not-supported`; targeted Ctrl+Break needs that group.
+- **`kill :signal` / `process-send-signal`** (0.5.0, process-protocol 0.13.0): Unix SBCL, ECL and CCL send the numeric signal to the direct child, skipping a child already reaped (#40 lifetime check). SBCL Unix with `:tree t` sends to the launch-time process group, even after the leader exited, using the same group-lifetime check; a handle launched without `:process-group t` signals `process-group-error` with a `continue` restart that sends the same signal to the direct child only. An explicit signal never falls back to termination. A failed `kill(2)` / `killpg(2)` other than "no such process" (a bad signal number, `EPERM`) signals `process-signal-error` with a `continue` restart that returns without sending (0.6.0, #46). A reaped group is skipped once a new process leads a group with its id. Windows: UIOP / SBCL cannot launch a child in a new console process group yet, so signal delivery signals `process-not-supported`; targeted Ctrl+Break needs that group.
 
 ## License
 
