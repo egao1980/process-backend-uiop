@@ -487,7 +487,11 @@ finalizer closes the job handle. Elsewhere, or when that fails: HANDLE as is."
   "INFO's process id. ABCL: Process.pid() (Java 9+); UIOP's PROCESS-INFO-PID
 goes through ABCL's SYS:PROCESS-PID, which reads a private field by
 reflection and fails on Java 17+ (InaccessibleObjectException) unless the
-JVM runs with --add-opens java.base/java.lang=ALL-UNNAMED."
+JVM runs with --add-opens java.base/java.lang=ALL-UNNAMED.
+Workaround (#57): UIOP's private PROCESS slot and ABCL's unexported
+SYS::PROCESS-JPROCESS, kept to this one function until ABCL's
+%PROCESS-PID uses Process.pid() (armedbear/abcl#684); then call
+UIOP:PROCESS-INFO-PID only."
   #+abcl
   (let ((process (slot-value info 'uiop/launch-program::process)))
     (or (ignore-errors (java:jcall "pid" (sys::process-jprocess process)))
