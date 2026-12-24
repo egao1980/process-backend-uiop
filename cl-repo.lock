@@ -5,42 +5,25 @@
  (:system "babel" :version "0.5.0" :index-digest
   "sha256:e163898ebbfdf2a26b9ce63823e0c4312e122ff4ed6e202150760e0ce9534150"
   :registry "https://ghcr.io")
- (:system "bordeaux-threads" :version "0.9.4" :index-digest
-  "sha256:15f113bba08e33a834563003cc0c292b46efdca7d0e8e036a6558258268f4270"
-  :registry "https://ghcr.io" :source-digest
-  "sha256:ef7c0a7da469ec570ad42290f705f2667c7db16d80050f436949f0e450e4151f")
- (:system "cl-ppcre" :version "2.1.2" :index-digest
-  "sha256:e42e6351e1bae1fd27c83ec90c69d38b89d1b5e8966bbc2926a7930d8ba4d35c"
-  :registry "https://ghcr.io" :source-digest
-  "sha256:de02c91fc843263508449b91284d5d7580bcc7dea6413562c89231e7788d17e5")
  (:system "concurrency-protocol" :version "0.1.0" :index-digest
   "sha256:fab5ffba7e8f804a3a2cd859c8bbb7be603c86dec0540cfa7392d67bedd326dc"
-  :registry "https://ghcr.io")
- (:system "dissect" :version "1.0.0" :index-digest
-  "sha256:64c43441ed71b129ec7972e9f62279bfdb0c781a1c95441e781be98732ad9c6b"
   :registry "https://ghcr.io")
  (:system "encoding-protocol" :version "0.13.0" :index-digest
   "sha256:6f60ce527d217784de5ea41c4d0caf445293eb3257d11d16060fe035943a171a"
   :registry "https://ghcr.io")
- (:system "global-vars" :version "1.0.0" :index-digest
-  "sha256:2ee2b7ba9d2cc298cb8d4556822c7aded9437e3ce080e1162f9da5c3a5ac0fd7"
-  :registry "https://ghcr.io")
  (:system "process-protocol" :version "0.14.0" :index-digest
   "sha256:9bb820b4be59f192d88126bab0965979692d8424685aaacf85fd9e114f4fc22d"
   :registry "https://ghcr.io")
- (:system "rove" :version "0.13.3" :index-digest
-  "sha256:0091f1a087230a6e0b7f916c4a6305b4d601ed5ac44029f2b92a3eaed7a5b51e"
+ (:system "rove" :version "0.15.0" :index-digest
+  "sha256:838bc6e32533f8edb8c94ce711a228c09554e4ebce86301751c5d73857686679"
+  :registry "https://ghcr.io")
+ (:system "rove-fixtures" :version "0.1.1" :index-digest
+  "sha256:6627b521e7990301dd3d8b53e87a951f4b626e0c714807a03e3ef70eab9cb7b7"
   :registry "https://ghcr.io")
  (:system "trivial-features" :version "1.0.1" :index-digest
   "sha256:15c8878cf6a4bc3ec0caee8cd71928e27d2142c53850034c8195a0006e08f920"
-  :registry "https://ghcr.io")
- (:system "trivial-garbage" :version "0.21.2" :index-digest
-  "sha256:2102aeefb7576aa2c30db2cacc83509cde10782ca7ff7aafad214d3d4b8b487a"
-  :registry "https://ghcr.io")
- (:system "trivial-gray-streams" :version "2.1" :index-digest
-  "sha256:3e24b9712a66f2325b95c553d2da0e975a3646751bb061076e1b3248e22a3534"
   :registry "https://ghcr.io"))
 ;;; the project files this lock was resolved from
 (:inputs
  (("process-backend-uiop.asd"
-   "sha256:2e6e955d4a6aa6d9b6b69e0f67bcc007b425cc669a703f3dc1d49f4bb9871916")))
+   "sha256:19d6dd4a3c5f6262262869063d0547e2826eb5c8242c1720949f40a9744bf016")))
