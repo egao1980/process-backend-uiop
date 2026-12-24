@@ -9,6 +9,10 @@
   :serial t
   :pathname "src"
   :components ((:file "package")
+               (:file "handle")
+               (:file "sbcl-unix" :if-feature (:and :sbcl (:not (:or :win32 :windows))))
+               (:file "sbcl-windows" :if-feature (:and :sbcl (:or :win32 :windows)))
+               (:file "portable")
                (:file "backend"))
   :in-order-to ((test-op (test-op "process-backend-uiop/tests"))))
 
