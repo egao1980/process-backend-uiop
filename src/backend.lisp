@@ -613,6 +613,27 @@ Elsewhere: just THUNK."
 (defmacro with-private-std-handles ((&rest specs) &body body)
   `(%call-with-private-std-handles (list ,@specs) (lambda () ,@body)))
 
+(defun %call-on-target (handle tree what report child-fn group-fn)
+  "Call CHILD-FN (TREE NIL) or GROUP-FN (TREE T, HANDLE launched with
+:PROCESS-GROUP T). TREE T on another handle signals PROCESS-GROUP-ERROR with a
+CONTINUE restart (REPORT) that calls CHILD-FN. WHAT names the operation."
+  (cond
+    ((not tree) (funcall child-fn))
+    ((handle-process-group-p handle) (funcall group-fn))
+    (t
+     (restart-case
+         (error 'process-protocol:process-group-error
+                :command (handle-command handle) :process handle
+                :message (format nil "~A :tree t needs a handle launched with :process-group t"
+                                 what))
+       (continue ()
+         :report (lambda (s) (write-string report s))
+         (funcall child-fn))))))
+
+(defconstant +sigterm+ 15)
+
+(defconstant +sigkill+ 9)
+
 (defun %kill-child (handle force)
   (uiop:terminate-process (handle-info handle) :urgent force))
 
@@ -651,14 +672,11 @@ new process leads a group with that id (#46). Once false it stays false."
        (when (uiop:process-alive-p (handle-info handle))
          (uiop:run-program (list "taskkill" "/T" "/F" "/PID" (princ-to-string pid))
                            :output nil :error-output nil :ignore-error-status t)))
-      (t
-       #+(and sbcl (not (or win32 windows)))
-       ;; The group outlives its leader while any member runs. Once reaped with
-       ;; no member left, the id is no longer ours (#40).
-       (when (%group-may-signal-p handle)
-         (%killpg pid (if force 9 15)))
-       #-(and sbcl (not (or win32 windows)))
-       (%kill-live-child handle force)))))
+      ((%group-signal-supported-p)
+       ;; The group outlives its leader while any member runs; the same
+       ;; reaped-group guards as an explicit signal (#40, #46).
+       (%signal-group handle (if force +sigkill+ +sigterm+)))
+      (t (%kill-live-child handle force)))))
 
 ;;; Explicit child signals (process-protocol 0.13.0, #42)
 ;;;
@@ -779,17 +797,9 @@ A failed killpg(2) other than ESRCH signals PROCESS-SIGNAL-ERROR (#46)."
 (defmethod process-protocol:process-send-signal
     ((handle uiop-process-handle) signum &key tree)
   (check-type signum integer)
-  (if tree
-      (if (handle-process-group-p handle)
-          (%signal-group handle signum)
-          (restart-case
-              (error 'process-protocol:process-group-error
-                     :command (handle-command handle) :process handle
-                     :message "signal :tree t needs a handle launched with :process-group t")
-            (continue ()
-              :report "Send the signal to the direct child only."
-              (%signal-live-child handle signum))))
-      (%signal-live-child handle signum))
+  (%call-on-target handle tree "signal" "Send the signal to the direct child only."
+                   (lambda () (%signal-live-child handle signum))
+                   (lambda () (%signal-group handle signum)))
   t)
 
 ;;; Files
@@ -1302,17 +1312,9 @@ A launch error is wrapped as PROCESS-ERROR naming COMMAND."
       (%wait handle (%make-deadline timeout))))
 
 (defmethod process-protocol:process-kill ((handle uiop-process-handle) &key force tree)
-  (cond
-    ((not tree) (%kill-live-child handle force))
-    ((handle-process-group-p handle) (%kill-tree handle force))
-    (t
-     (restart-case
-         (error 'process-protocol:process-group-error
-                :command (handle-command handle) :process handle
-                :message "kill :tree t needs a handle launched with :process-group t")
-       (continue ()
-         :report "Kill the direct child only."
-         (%kill-live-child handle force)))))
+  (%call-on-target handle tree "kill" "Kill the direct child only."
+                   (lambda () (%kill-live-child handle force))
+                   (lambda () (%kill-tree handle force)))
   t)
 
 (defmethod process-protocol:process-pid ((handle uiop-process-handle))
