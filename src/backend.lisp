@@ -609,11 +609,21 @@ belong to another process (#40). Checking reaps a child that has exited."
   (unless (process-protocol:process-exit-code handle)
     (%kill-child handle force)))
 
+(defun %group-id-reused-p (pgid)
+  "True when a live process has pid PGID and leads its own group. Our leader is
+reaped, so that process is new and the group id is no longer ours (#46)."
+  #+(and sbcl (not (or win32 windows))) (eql (%getpgid pgid) pgid)
+  #-(and sbcl (not (or win32 windows))) (progn pgid nil))
+
 (defun %group-may-signal-p (handle)
   "True when HANDLE's process group id still belongs to its launch: the child
-is not reaped yet, or the group had members when it was reaped (#40)."
-  (or (null (process-protocol:process-exit-code handle))
-      (handle-group-alive% handle)))
+is not reaped yet, or the group had members when it was reaped (#40) and no
+new process leads a group with that id (#46). Once false it stays false."
+  (cond ((null (process-protocol:process-exit-code handle)) t)
+        ((not (handle-group-alive% handle)) nil)
+        ((%group-id-reused-p (handle-pid handle))
+         (setf (handle-group-alive% handle) nil))
+        (t t)))
 
 (defun %kill-tree (handle force)
   "Signal HANDLE's whole tree. HANDLE was launched with :PROCESS-GROUP T."
@@ -647,6 +657,18 @@ is not reaped yet, or the group had members when it was reaped (#40)."
 ;;; console process group, so Windows signals PROCESS-NOT-SUPPORTED rather
 ;;; than falling back to termination.
 
+(defconstant +esrch+ 3
+  "ESRCH: the same number on Linux, macOS and the BSDs.")
+
+(defun %kill-status (result)
+  "RESULT of kill(2) / killpg(2) → NIL on success, :GONE for ESRCH, else errno
+(SBCL) or T (no errno reader)."
+  (cond ((eql result 0) nil)
+        (t
+         #+sbcl (let ((errno (sb-alien:get-errno)))
+                  (if (eql errno +esrch+) :gone errno))
+         #-sbcl t)))
+
 (defun %signal-delivery-supported-p ()
   #+(and (or sbcl ecl ccl) (not (or win32 windows))) t
   #-(and (or sbcl ecl ccl) (not (or win32 windows))) nil)
@@ -657,20 +679,23 @@ is not reaped yet, or the group had members when it was reaped (#40)."
 
 #+(and sbcl (not (or win32 windows)))
 (defun %send-pid-signal (pid signum)
-  "kill(2) PID with SIGNUM. A gone child (ESRCH) is not an error."
-  (sb-alien:alien-funcall
-   (sb-alien:extern-alien "kill" (function sb-alien:int sb-alien:int sb-alien:int))
-   pid signum))
+  "kill(2) PID with SIGNUM. → NIL when sent, :GONE when PID no longer exists
+(ESRCH), else errno."
+  (%kill-status
+   (sb-alien:alien-funcall
+    (sb-alien:extern-alien "kill" (function sb-alien:int sb-alien:int sb-alien:int))
+    pid signum)))
 
 #+(and ecl (not (or win32 windows)))
 (defun %send-pid-signal (pid signum)
-  "Send SIGNUM to PID with ECL's killpid. A gone child (ESRCH) is not an error."
-  (si:killpid pid signum))
+  "Send SIGNUM to PID with ECL's killpid. → NIL when sent, else T (ECL gives no
+errno)."
+  (%kill-status (si:killpid pid signum)))
 
 #+(and ccl (not (or win32 windows)))
 (defun %send-pid-signal (pid signum)
-  "kill(2) PID with SIGNUM. A gone child (ESRCH) is not an error."
-  (ccl:external-call "kill" :int pid :int signum :int))
+  "kill(2) PID with SIGNUM. → NIL when sent, else T (CCL exports no errno reader)."
+  (%kill-status (ccl:external-call "kill" :int pid :int signum :int)))
 
 #-(and (or sbcl ecl ccl) (not (or win32 windows)))
 (defun %send-pid-signal (pid signum)
@@ -680,8 +705,9 @@ is not reaped yet, or the group had members when it was reaped (#40)."
 
 #+(and sbcl (not (or win32 windows)))
 (defun %send-group-signal (pid signum)
-  "killpg(2) PID's process group with SIGNUM. A gone group (ESRCH) is not an error."
-  (%killpg pid signum))
+  "killpg(2) PID's process group with SIGNUM. → NIL when sent, :GONE when the
+group no longer exists (ESRCH), else errno."
+  (%kill-status (%killpg pid signum)))
 
 #-(and sbcl (not (or win32 windows)))
 (defun %send-group-signal (pid signum)
@@ -694,20 +720,36 @@ is not reaped yet, or the group had members when it was reaped (#40)."
     (error 'process-protocol:process-not-supported
            :message "child signal delivery is unsupported on this platform")))
 
+(defun %check-signal-status (handle signum target status)
+  "Signal PROCESS-SIGNAL-ERROR for a failed delivery STATUS (%KILL-STATUS) other
+than :GONE, with a CONTINUE restart that returns without sending (#46)."
+  (when (and status (not (eq status :gone)))
+    (restart-case
+        (error 'process-protocol:process-signal-error
+               :signum signum :command (handle-command handle)
+               :message (format nil "~A of signal ~D failed~@[ (errno ~D)~]"
+                                target signum (and (integerp status) status)))
+      (continue ()
+        :report "Return without sending the signal."
+        nil)))
+  status)
+
 (defun %signal-live-child (handle signum)
   "Send SIGNUM to HANDLE's direct child unless it was reaped: after the reap its
-pid may belong to another process (#40). Checking reaps an exited child."
+pid may belong to another process (#40). Checking reaps an exited child.
+A failed kill(2) other than ESRCH signals PROCESS-SIGNAL-ERROR (#46)."
   (%require-signal-support)
   (unless (process-protocol:process-exit-code handle)
     (let ((pid (handle-pid handle)))
       (unless (typep pid '(integer 1))
         (error 'process-protocol:process-not-supported
                :message "child signal delivery needs a known child pid"))
-      (%send-pid-signal pid signum))))
+      (%check-signal-status handle signum "kill(2)" (%send-pid-signal pid signum)))))
 
 (defun %signal-group (handle signum)
   "Send SIGNUM to HANDLE's process group. HANDLE was launched with
-:PROCESS-GROUP T; the group lifetime check matches PROCESS-KILL (#40)."
+:PROCESS-GROUP T; the group lifetime check matches PROCESS-KILL (#40).
+A failed killpg(2) other than ESRCH signals PROCESS-SIGNAL-ERROR (#46)."
   (unless (%group-signal-supported-p)
     (error 'process-protocol:process-not-supported
            :message "process-group signal delivery is unsupported on this platform"))
@@ -715,7 +757,11 @@ pid may belong to another process (#40). Checking reaps an exited child."
     (if (null pid)
         (%signal-live-child handle signum)
         (when (%group-may-signal-p handle)
-          (%send-group-signal pid signum)))))
+          (when (eq :gone (%check-signal-status handle signum "killpg(2)"
+                                                (%send-group-signal pid signum)))
+            ;; Empty now: once the leader is reaped the id may be reused.
+            (when (process-protocol:process-exit-code handle)
+              (setf (handle-group-alive% handle) nil)))))))
 
 (defmethod process-protocol:process-send-signal
     ((handle uiop-process-handle) signum &key tree)
