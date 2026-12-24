@@ -4,7 +4,7 @@
   :author "Nikolai Matiushev"
   :license "MIT"
   :depends-on ((:version "process-protocol" "0.14.0")
-               "encoding-protocol" (:version "concurrency-protocol" "0.1.0"))
+               (:version "encoding-protocol" "0.17.7") (:version "concurrency-protocol" "0.2.0"))
 
   :serial t
   :pathname "src"

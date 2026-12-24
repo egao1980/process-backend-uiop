@@ -371,6 +371,46 @@ Yields NIL when this Lisp cannot set a variable."
               (ok (equal "1|missing" (child (list "FOO=1" (cons *probe* nil)) :merge)))
               (ok (equal "1|missing" (child '("FOO=1") :replace))))))))
 
+(deftest env-path-finds-bare-program
+  ;; #58: a bare program is looked up in the child's PATH, not the parent's.
+  (if (windows-p)
+      (skip "Unix PATH")
+      (progn
+        (with-fixture (dir tool-dir)
+          (let ((path (string-right-trim "/" (uiop:native-namestring dir))))
+            (multiple-value-bind (code out)
+                (process-protocol:run '("pbu-tool") :env (list (cons "PATH" path))
+                                                    :output :string)
+              (ok (eql 0 code))
+              (ok (equal (format nil "found~%") out)))))
+        (with-fixture (dir tool-on-parent-path)
+          (declare (ignore dir))
+          (ok (signals (process-protocol:run '("pbu-tool")
+                                             :env '(("ONLY" . "1")) :env-mode :replace)
+                       'process-protocol:process-error)
+              ":replace without PATH does not search the parent's PATH")))))
+
+(deffixture tool-dir ()
+  "A fresh directory holding an executable sh script pbu-tool (prints found)."
+  (let* ((dir (uiop:ensure-directory-pathname
+               (merge-pathnames (format nil "pbu-path-~36R" (random (expt 36 8)))
+                                (uiop:temporary-directory))))
+         (script (merge-pathnames "pbu-tool" dir)))
+    (ensure-directories-exist script)
+    (with-open-file (s script :direction :output :if-exists :supersede)
+      (format s "#!/bin/sh~%echo found~%"))
+    (process-protocol:run (list "/bin/chmod" "755" (uiop:native-namestring script)))
+    (yield dir)
+    (uiop:delete-directory-tree dir :validate t)))
+
+(deffixture tool-on-parent-path (tool-dir)
+  "TOOL-DIR at the front of this process's PATH, restored afterwards."
+  (let ((old (process-protocol:environment-variable "PATH")))
+    (setf (process-protocol:environment-variable "PATH")
+          (format nil "~a~@[:~a~]" (string-right-trim "/" (uiop:native-namestring tool-dir)) old))
+    (yield tool-dir)
+    (setf (process-protocol:environment-variable "PATH") old)))
+
 ;;; Pipe capture (egao1980/compute-backend-seatbelt#2)
 
 #-(or win32 windows)

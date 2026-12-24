@@ -226,11 +226,24 @@ LAUNCH-PROGRAM, which a Miser UIOP port older than 2026-12-24 drops (#47)."
                 (loop for name in unsets append (list "-u" name)))
             (process-protocol:environment-strings entries))))
 
+(defun %child-path (env env-mode)
+  "The child's PATH given ENV and ENV-MODE, or NIL when it has none."
+  (let ((parent (process-protocol:environment-variable "PATH")))
+    (if (and (null env) (eq env-mode :merge))
+        parent
+        (cdr (assoc "PATH"
+                    (process-protocol:merge-environment
+                     env :base (when parent (list (concatenate 'string "PATH=" parent)))
+                     :mode env-mode :case-insensitive nil)
+                    :test #'string=)))))
+
 #+(or ccl ecl)
-(defun %check-program-present (command directory)
+(defun %check-program-present (command directory env env-mode)
   "On Unix these Lisps report exec failure as an ordinary child exit.
 Check for a missing file before launching, without guessing from the status
-or stderr. Leave actual executable selection and permissions to exec."
+or stderr. Leave actual executable selection and permissions to exec.
+A bare name is looked up in the child's PATH (ENV / ENV-MODE, #58), as env(1)
+and exec do."
   (let ((program (first command)))
     (when (and (uiop:os-unix-p) (stringp program))
       (flet ((resolve-dir (dir base)
@@ -244,7 +257,7 @@ or stderr. Leave actual executable selection and permissions to exec."
               (file (uiop:parse-native-namestring program)))
           (unless (if (find #\/ program)
                       (uiop:file-exists-p (uiop:merge-pathnames* file cwd))
-                      (loop for entry in (uiop:split-string (or (process-protocol:environment-variable "PATH") "/usr/bin:/bin")
+                      (loop for entry in (uiop:split-string (or (%child-path env env-mode) "/usr/bin:/bin")
                                                             :separator ":")
                             for dir = (resolve-dir entry cwd)
                             thereis (uiop:file-exists-p (uiop:merge-pathnames* file dir))))
@@ -257,7 +270,7 @@ or stderr. Leave actual executable selection and permissions to exec."
   (check-type env-mode (member :merge :replace))
   (let ((cmd (%normalize-command command shell)))
     #+(or ccl ecl)
-    (when (consp cmd) (%check-program-present cmd directory))
+    (when (consp cmd) (%check-program-present cmd directory env env-mode))
     (if (and (null env) (eq env-mode :merge))
         (values cmd '())
         (let ((base (%inherited-environment)))
