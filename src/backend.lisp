@@ -198,7 +198,11 @@ pass a verbatim command line)."
                :message "string command requires :shell t"))))))
 
 (defun %inherited-environment ()
-  "The parent environment as \"NAME=VALUE\" strings, or :UNSUPPORTED."
+  "The parent environment as \"NAME=VALUE\" strings, or :UNSUPPORTED.
+Miser: MISER-SYS:ENVIRONMENT; the child gets :ENVIRONMENT through UIOP's
+LAUNCH-PROGRAM, which a Miser UIOP port older than 2026-12-24 drops (#47)."
+  #+miser (miser-sys:environment)
+  #-miser
   (let ((environ #+sbcl (find-symbol "POSIX-ENVIRON" "SB-EXT") #-sbcl nil))
     (if (and environ (fboundp environ))
         (funcall environ)
