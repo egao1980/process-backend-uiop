@@ -316,7 +316,7 @@ ENV-MODE, #58), as env(1) and exec do."
      (%group-error command (format nil ":process-group t is not supported by this backend on ~a"
                                    (lisp-implementation-type))))
     ((and (not (process-protocol:windows-p))
-          (member input '(t :interactive)))
+          (member input '(t :interactive :inherit)))
      (%group-error command ":process-group t needs a non-inherited :input (SBCL keeps a child that shares the terminal's stdin in the parent's group)"))))
 
 (defun %make-handle (command info process-group)
@@ -582,12 +582,28 @@ and does not read) has its pipe closed under it."
                            (t 1))))
           (if (< (- n lead) want) (subseq octets 0 lead) octets)))))
 
+(defun %stdio-spec (spec)
+  "SPEC for UIOP: :INHERIT (process-protocol 0.15.0, #62) is UIOP's :INTERACTIVE,
+the parent's own descriptor as is."
+  (if (eq spec :inherit) :interactive spec))
+
+(defun %capture-kind (capture name)
+  "BACKEND-RUN's kind for CAPTURE (of option NAME): :INHERIT, or as
+PROCESS-PROTOCOL:NORMALIZE-CAPTURE (which refuses :INHERIT)."
+  (if (eq capture :inherit)
+      :inherit
+      (process-protocol:normalize-capture capture name)))
+
+(defun %captured-p (kind)
+  (member kind '(:octets :string)))
+
 (defun %decode (octets kind encoding command &optional truncated)
   "Captured OCTETS as KIND: NIL → empty octets, :OCTETS → OCTETS, :STRING → decoded.
 TRUNCATED: OCTETS were cut at the output limit; a UTF-8 character split by the
 cut is dropped."
   (ecase kind
     ((nil) (%empty-octets))
+    (:inherit nil)
     (:octets octets)
     (:string
      (handler-case (encoding-protocol:decode-octets
@@ -610,10 +626,10 @@ cut is dropped."
 
 (defun %capture (path kind encoding command limit)
   "PATH's captured output as KIND. → (values decoded truncated-p)."
-  (if kind
+  (if (%captured-p kind)
       (multiple-value-bind (octets truncated) (%read-octets-limited path limit)
         (values (%decode octets kind encoding command truncated) truncated))
-      (values (%empty-octets) nil)))
+      (values (%decode nil kind encoding command) nil)))
 
 ;;; Pipe capture
 ;;;
@@ -844,10 +860,10 @@ A launch error is wrapped as PROCESS-ERROR naming COMMAND."
   (check-type timeout (or null (real 0)))
   (check-type output-limit (or null (integer 0)))
   (when process-group (%check-group-request command input))
-  (let* ((out-kind (process-protocol:normalize-capture output :output))
+  (let* ((out-kind (%capture-kind output :output))
          (err-kind (cond (discard-stderr nil)
-                         (error-output-p (process-protocol:normalize-capture error-output :error-output))
-                         (error-p (process-protocol:normalize-capture error :error))
+                         (error-output-p (%capture-kind error-output :error-output))
+                         (error-p (%capture-kind error :error))
                          (t :octets)))
          (encoding (cond (external-format-p (%encoding external-format))
                          ;; The locale is read only when text is encoded or decoded.
@@ -864,7 +880,7 @@ A launch error is wrapped as PROCESS-ERROR naming COMMAND."
          (finished nil))
     (multiple-value-bind (cmd env-keys) (%command-and-env command shell env env-mode directory)
       (unwind-protect
-           (let* ((octets (%input-octets input encoding))
+           (let* ((octets (%input-octets (%stdio-spec input) encoding))
                   ;; With pipes, octets go to stdin through a pipe: no file
                   ;; holds them (process-protocol#29).
                   (fed (and pipes (typep octets 'octets)))
@@ -875,12 +891,16 @@ A launch error is wrapped as PROCESS-ERROR naming COMMAND."
                                (push path temps)
                                (%write-octets octets path)))
                             (t octets)))
-                  (out-file (when (and out-kind (not pipes))
+                  (out-file (when (and (%captured-p out-kind) (not pipes))
                               (car (push (%temp-file "process-out") temps))))
-                  (err-file (when (and err-kind (not pipes))
+                  (err-file (when (and (%captured-p err-kind) (not pipes))
                               (car (push (%temp-file "process-err") temps))))
-                  (info (let ((out-spec (if (and pipes out-kind) :stream out-file))
-                              (err-spec (if (and pipes err-kind) :stream err-file)))
+                  (info (let ((out-spec (cond ((eq out-kind :inherit) :interactive)
+                                              ((and pipes out-kind) :stream)
+                                              (t out-file)))
+                              (err-spec (cond ((eq err-kind :inherit) :interactive)
+                                              ((and pipes err-kind) :stream)
+                                              (t err-file))))
                           (apply #'%launch command cmd in out-spec err-spec directory env-keys
                                  (when pipes (list :element-type '(unsigned-byte 8))))))
                   ;; Drain before anything can block: a full pipe stalls the child.
@@ -935,7 +955,7 @@ A launch error is wrapped as PROCESS-ERROR naming COMMAND."
     (multiple-value-bind (cmd env-keys) (%command-and-env command shell env env-mode directory)
       (%make-handle
        command
-       (apply #'%launch command cmd (or input :stream) (or output :stream) (or error-output :stream)
+       (apply #'%launch command cmd (%stdio-spec (or input :stream)) (%stdio-spec (or output :stream)) (%stdio-spec (or error-output :stream))
               directory env-keys
               :element-type element-type
               (when external-format (list :external-format external-format)))
@@ -965,6 +985,10 @@ A launch error is wrapped as PROCESS-ERROR naming COMMAND."
 
 (defmethod process-protocol:backend-supports-p
     ((backend uiop-process-backend) (capability (eql :output-limit)))
+  t)
+
+(defmethod process-protocol:backend-supports-p
+    ((backend uiop-process-backend) (capability (eql :inherit-stdio)))
   t)
 
 (defmethod process-protocol:process-alive-p ((handle uiop-process-handle))
