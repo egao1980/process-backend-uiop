@@ -14,6 +14,9 @@
    (group-alive :initform t :accessor handle-group-alive%
                 :documentation "Unix, :PROCESS-GROUP T: NIL once the group had no member
 left when the child was reaped. Its id may then belong to another group (#40).")
+   (text-streams :initform nil :accessor handle-text-streams%
+                 :documentation "Character pipes (#65): (STDIN STDOUT STDERR), each an
+encoding-protocol text stream over the octet pipe or NIL; NIL for octet pipes.")
    (exit-code :initform nil :accessor handle-exit-code%)))
 
 (defstruct (feed (:constructor %new-feed ()))

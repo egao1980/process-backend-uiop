@@ -1,10 +1,10 @@
 (defsystem "process-backend-uiop"
-  :version "0.7.1"
+  :version "0.8.0"
   :description "UIOP backend for process-protocol"
   :author "Nikolai Matiushev"
   :license "MIT"
   :depends-on ((:version "process-protocol" "0.17.0")
-               (:version "encoding-protocol" "0.20.0") (:version "concurrency-protocol" "0.2.0"))
+               (:version "encoding-protocol" "0.21.0") "encoding-protocol/text-stream" (:version "concurrency-protocol" "0.2.0"))
 
   :serial t
   :pathname "src"

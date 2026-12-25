@@ -17,8 +17,8 @@
  (:system "dissect" :version "1.0.0" :index-digest
   "sha256:64c43441ed71b129ec7972e9f62279bfdb0c781a1c95441e781be98732ad9c6b"
   :registry "https://ghcr.io" :lisps ("ccl"))
- (:system "encoding-protocol" :version "0.20.0" :index-digest
-  "sha256:70569ac7c6306abbdcbfb401a2997757f275812bda817fc74590596debab51ac"
+ (:system "encoding-protocol" :version "0.21.0" :index-digest
+  "sha256:beadec8462113beaf0c317f94ac215525c52fac5ba01bbb1392801e1c5318c90"
   :registry "https://ghcr.io")
  (:system "global-vars" :version "1.0.0" :index-digest
   "sha256:2ee2b7ba9d2cc298cb8d4556822c7aded9437e3ce080e1162f9da5c3a5ac0fd7"
@@ -46,17 +46,17 @@
   :registry "https://ghcr.io" :lisps ("ccl"))
  (:system "trivial-gray-streams" :version "2.1.0.1" :index-digest
   "sha256:1f7be86321371fe6541d1e721e6785104b78e6648c48bbd385bba21b6e4dbb99"
-  :registry "https://ghcr.io" :lisps ("ccl")))
+  :registry "https://ghcr.io"))
 ;;; the project files this lock was resolved from
 (:inputs
  (("process-backend-uiop.asd"
-   "sha256:4a1401f8075b3734048b8755f42952dab0bb829e19f7bf3fc4daf6dfb9a3af96")))
+   "sha256:d88abc97fb0d36067e39114769aeb768f554cf98988df8302ecd39322ef4e70d")))
 ;;; the Lisps this lock was resolved for, with their features
 (:lisps
  (("sbcl" :features
-   (:cl+ssl-homebrew-arm64-found :cl+ssl-foreign-libs-already-loaded :cffi
+   (:cl+ssl-homebrew-arm64-found :cl+ssl-foreign-libs-already-loaded
     :idna-unicode :cl-unicode :split-sequence :cl-ppcre :bordeaux-threads
-    :global-vars :flexi-streams :sbcl-uses-sb-rotate-byte :thread-support
+    :global-vars :cffi :flexi-streams :sbcl-uses-sb-rotate-byte :thread-support
     :asdf3.3 :asdf3.2 :asdf3.1 :asdf3 :asdf2 :asdf :os-macosx :os-unix
     :non-base-chars-exist-p :asdf-unicode :ros.script :ros.init
     :arena-allocator :arm64 :gencgc :64-bit :ansi-cl :bsd :common-lisp :darwin
