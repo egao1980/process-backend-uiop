@@ -22,6 +22,23 @@
          :command command :cause cause
          :message (format nil "~a: ~a" message cause)))
 
+(defun %default-external-format (command)
+  "PROCESS-PROTOCOL:DEFAULT-EXTERNAL-FORMAT (the current locale's encoding), read
+now on the caller's thread. PROCESS-ERROR naming COMMAND unless it is a keyword
+encoding-protocol knows."
+  (let ((format (process-protocol:default-external-format)))
+    (unless (keywordp format)
+      (error 'process-protocol:process-error
+             :command command
+             :message (format nil "the locale's encoding ~s is not an encoding keyword" format)))
+    (unless (handler-case (encoding-protocol:find-encoding format)
+              (encoding-protocol:encoding-error (c)
+                (%wrap command (format nil "cannot load the locale's encoding ~s" format) c)))
+      (error 'process-protocol:process-error
+             :command command
+             :message (format nil "the locale's encoding ~s is not a known encoding" format)))
+    format))
+
 ;;; Command + environment
 ;;;
 ;;; Windows: UIOP gives a list command C-runtime quoting (" → \"), which is
@@ -822,17 +839,23 @@ A launch error is wrapped as PROCESS-ERROR naming COMMAND."
     ((backend uiop-process-backend) command
      &key input (output :octets) (error-output :octets error-output-p) (error nil error-p)
        directory env (env-mode :merge) timeout discard-stderr shell
-       (external-format :utf-8) process-group output-limit)
+       (external-format nil external-format-p) process-group output-limit)
   (declare (ignore backend))
   (check-type timeout (or null (real 0)))
   (check-type output-limit (or null (integer 0)))
   (when process-group (%check-group-request command input))
-  (let* ((encoding (%encoding external-format))
-         (out-kind (process-protocol:normalize-capture output :output))
+  (let* ((out-kind (process-protocol:normalize-capture output :output))
          (err-kind (cond (discard-stderr nil)
                          (error-output-p (process-protocol:normalize-capture error-output :error-output))
                          (error-p (process-protocol:normalize-capture error :error))
                          (t :octets)))
+         (encoding (cond (external-format-p (%encoding external-format))
+                         ;; The locale is read only when text is encoded or decoded.
+                         ((or (eq out-kind :string) (eq err-kind :string)
+                              (stringp input)
+                              (and (streamp input)
+                                   (not (subtypep (stream-element-type input) '(unsigned-byte 8)))))
+                          (%default-external-format command))))
          (pipes (%pipe-capture-p))
          (temps '())
          (handle nil)
@@ -900,17 +923,22 @@ A launch error is wrapped as PROCESS-ERROR naming COMMAND."
 (defmethod process-protocol:backend-launch
     ((backend uiop-process-backend) command
      &key input output (error-output nil error-output-p) error directory env
-       (env-mode :merge) shell element-type (external-format :utf-8) process-group)
+       (env-mode :merge) shell element-type (external-format nil external-format-p) process-group)
   (declare (ignore backend))
   (when process-group (%check-group-request command input))
-  (let ((element-type (process-protocol:normalize-element-type element-type))
-        (error-output (if error-output-p error-output error)))
+  (let* ((element-type (process-protocol:normalize-element-type element-type))
+         (error-output (if error-output-p error-output error))
+         (external-format (cond (external-format-p external-format)
+                                ;; The locale is read only for character streams.
+                                ((subtypep element-type 'character)
+                                 (%default-external-format command)))))
     (multiple-value-bind (cmd env-keys) (%command-and-env command shell env env-mode directory)
       (%make-handle
        command
-       (%launch command cmd (or input :stream) (or output :stream) (or error-output :stream)
-                directory env-keys
-                :element-type element-type :external-format external-format)
+       (apply #'%launch command cmd (or input :stream) (or output :stream) (or error-output :stream)
+              directory env-keys
+              :element-type element-type
+              (when external-format (list :external-format external-format)))
        process-group))))
 
 (defmethod process-protocol:process-wait ((handle uiop-process-handle) &key timeout)
