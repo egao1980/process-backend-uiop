@@ -1,5 +1,5 @@
 (defsystem "process-backend-uiop"
-  :version "0.6.0"
+  :version "0.7.0"
   :description "UIOP backend for process-protocol"
   :author "Nikolai Matiushev"
   :license "MIT"

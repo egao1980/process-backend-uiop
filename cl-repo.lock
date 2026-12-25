@@ -51,7 +51,7 @@
 ;;; the project files this lock was resolved from
 (:inputs
  (("process-backend-uiop.asd"
-   "sha256:7de5b2e63fa77fbe65770987fac1eef7ad0813fbbadbac61a02ac8757cd9f8fe")))
+   "sha256:fdbac71c763b44bdf94cf848a0b516f14fd4942d2b260ff77f680cf26b0ecb4c")))
 ;;; the Lisps this lock was resolved for, with their features
 (:lisps
  (("sbcl" :features
