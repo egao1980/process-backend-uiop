@@ -22,6 +22,23 @@
          :command command :cause cause
          :message (format nil "~a: ~a" message cause)))
 
+(defun %default-external-format (command)
+  "PROCESS-PROTOCOL:DEFAULT-EXTERNAL-FORMAT (the current locale's encoding), read
+now on the caller's thread. PROCESS-ERROR naming COMMAND unless it is a keyword
+encoding-protocol knows."
+  (let ((format (process-protocol:default-external-format)))
+    (unless (keywordp format)
+      (error 'process-protocol:process-error
+             :command command
+             :message (format nil "the locale's encoding ~s is not an encoding keyword" format)))
+    (unless (handler-case (encoding-protocol:find-encoding format)
+              (encoding-protocol:encoding-error (c)
+                (%wrap command (format nil "cannot load the locale's encoding ~s" format) c)))
+      (error 'process-protocol:process-error
+             :command command
+             :message (format nil "the locale's encoding ~s is not a known encoding" format)))
+    format))
+
 ;;; Command + environment
 ;;;
 ;;; Windows: UIOP gives a list command C-runtime quoting (" → \"), which is
@@ -181,16 +198,12 @@ pass a verbatim command line)."
                :command command
                :message "string command requires :shell t"))))))
 
-(defun %inherited-environment ()
-  "The parent environment as \"NAME=VALUE\" strings, or :UNSUPPORTED.
-Miser: MISER-SYS:ENVIRONMENT; the child gets :ENVIRONMENT through UIOP's
-LAUNCH-PROGRAM, which a Miser UIOP port older than 2026-12-24 drops (#47)."
-  #+miser (miser-sys:environment)
-  #-miser
-  (let ((environ #+sbcl (find-symbol "POSIX-ENVIRON" "SB-EXT") #-sbcl nil))
-    (if (and environ (fboundp environ))
-        (funcall environ)
-        :unsupported)))
+(defun %uiop-environment-p ()
+  "True when this Lisp's UIOP:LAUNCH-PROGRAM gives the child :ENVIRONMENT: SBCL,
+and Miser with a UIOP port from 2026-12-24 on (#47). CCL's UIOP drops it (#54),
+so the other Lisps go through env(1) on Unix."
+  #+(or sbcl miser) t
+  #-(or sbcl miser) nil)
 
 (defun %entry-name (entry)
   (if (consp entry)
@@ -199,7 +212,7 @@ LAUNCH-PROGRAM, which a Miser UIOP port older than 2026-12-24 drops (#47)."
                           (length entry)))))
 
 (defun %env-wrapper (env env-mode)
-  "env(1) argv prefix giving the child ENV / ENV-MODE (Unix, no environ access)."
+  "env(1) argv prefix giving the child ENV / ENV-MODE (Unix, a UIOP without :ENVIRONMENT)."
   (let* ((entries (process-protocol:merge-environment env :mode :replace
                                                           :case-insensitive nil))
          (unsets (remove-if (lambda (name) (assoc name entries :test #'string=))
@@ -255,22 +268,22 @@ ENV-MODE, #58), as env(1) and exec do."
       (%check-program-present cmd directory env env-mode))
     (if (and (null env) (eq env-mode :merge))
         (values cmd '())
-        (let ((base (%inherited-environment)))
-          (cond
-            ((listp base)
-             (values cmd
-                     (list :environment
-                           (process-protocol:environment-strings
-                            (process-protocol:merge-environment env :base base :mode env-mode)))))
-            ((process-protocol:windows-p)
-             (error 'process-protocol:process-error
-                    :command command
-                    :message (format nil ":env is not supported by this backend on ~a / Windows"
-                                     (lisp-implementation-type))))
-            (t
-             (values (append (%env-wrapper env env-mode)
-                             (if (stringp cmd) (list "/bin/sh" "-c" cmd) cmd))
-                     '())))))))
+        (cond
+          ((%uiop-environment-p)
+           (values cmd
+                   (list :environment
+                         (process-protocol:environment-strings
+                          (process-protocol:merge-environment
+                           env :base (process-protocol:environment) :mode env-mode)))))
+          ((process-protocol:windows-p)
+           (error 'process-protocol:process-error
+                  :command command
+                  :message (format nil ":env is not supported by this backend on ~a / Windows"
+                                   (lisp-implementation-type))))
+          (t
+           (values (append (%env-wrapper env env-mode)
+                           (if (stringp cmd) (list "/bin/sh" "-c" cmd) cmd))
+                   '()))))))
 
 ;;; Process groups (process-protocol 0.4.0)
 ;;;
@@ -299,7 +312,7 @@ ENV-MODE, #58), as env(1) and exec do."
      (%group-error command (format nil ":process-group t is not supported by this backend on ~a"
                                    (lisp-implementation-type))))
     ((and (not (process-protocol:windows-p))
-          (member input '(t :interactive)))
+          (member input '(t :interactive :inherit)))
      (%group-error command ":process-group t needs a non-inherited :input (SBCL keeps a child that shares the terminal's stdin in the parent's group)"))))
 
 (defun %make-handle (command info process-group)
@@ -551,19 +564,20 @@ and does not read) has its pipe closed under it."
         (ignore-errors (close stream :abort t)))
       (ignore-errors (stack-concurrency:join-thread thread :timeout 5)))))
 
-(defun %utf-8-whole (octets)
-  "OCTETS without a trailing UTF-8 sequence cut short."
-  (let* ((n (length octets))
-         (lead (loop for i from (1- n) downto (max 0 (- n 4))
-                     unless (= #b10 (ldb (byte 2 6) (aref octets i)))
-                       return i)))
-    (if (null lead)
-        octets
-        (let* ((b (aref octets lead))
-               (want (cond ((< b #x80) 1) ((= (ldb (byte 3 5) b) #b110) 2)
-                           ((= (ldb (byte 4 4) b) #b1110) 3) ((= (ldb (byte 5 3) b) #b11110) 4)
-                           (t 1))))
-          (if (< (- n lead) want) (subseq octets 0 lead) octets)))))
+(defun %stdio-spec (spec)
+  "SPEC for UIOP: :INHERIT (process-protocol 0.15.0, #62) is UIOP's :INTERACTIVE,
+the parent's own descriptor as is."
+  (if (eq spec :inherit) :interactive spec))
+
+(defun %capture-kind (capture name)
+  "BACKEND-RUN's kind for CAPTURE (of option NAME): :INHERIT, or as
+PROCESS-PROTOCOL:NORMALIZE-CAPTURE (which refuses :INHERIT)."
+  (if (eq capture :inherit)
+      :inherit
+      (process-protocol:normalize-capture capture name)))
+
+(defun %captured-p (kind)
+  (member kind '(:octets :string)))
 
 (defun %decode (octets kind encoding command &optional truncated)
   "Captured OCTETS as KIND: NIL → empty octets, :OCTETS → OCTETS, :STRING → decoded.
@@ -571,11 +585,14 @@ TRUNCATED: OCTETS were cut at the output limit; a UTF-8 character split by the
 cut is dropped."
   (ecase kind
     ((nil) (%empty-octets))
+    (:inherit nil)
     (:octets octets)
     (:string
      (handler-case (encoding-protocol:decode-octets
-                    (if (and truncated (member encoding '(:utf-8 :utf8)))
-                        (%utf-8-whole octets)
+                    (if (and truncated (eq :utf-8 (encoding-protocol:find-encoding encoding)))
+                        ;; Other encodings: encoding-protocol#79 (#55).
+                        (subseq octets 0 (- (length octets)
+                                            (encoding-protocol:utf-8-incomplete-tail-length octets)))
                         octets)
                     :encoding encoding)
        (encoding-protocol:encoding-error (c)
@@ -593,10 +610,10 @@ cut is dropped."
 
 (defun %capture (path kind encoding command limit)
   "PATH's captured output as KIND. → (values decoded truncated-p)."
-  (if kind
+  (if (%captured-p kind)
       (multiple-value-bind (octets truncated) (%read-octets-limited path limit)
         (values (%decode octets kind encoding command truncated) truncated))
-      (values (%empty-octets) nil)))
+      (values (%decode nil kind encoding command) nil)))
 
 ;;; Pipe capture
 ;;;
@@ -822,17 +839,23 @@ A launch error is wrapped as PROCESS-ERROR naming COMMAND."
     ((backend uiop-process-backend) command
      &key input (output :octets) (error-output :octets error-output-p) (error nil error-p)
        directory env (env-mode :merge) timeout discard-stderr shell
-       (external-format :utf-8) process-group output-limit)
+       (external-format nil external-format-p) process-group output-limit)
   (declare (ignore backend))
   (check-type timeout (or null (real 0)))
   (check-type output-limit (or null (integer 0)))
   (when process-group (%check-group-request command input))
-  (let* ((encoding (%encoding external-format))
-         (out-kind (process-protocol:normalize-capture output :output))
+  (let* ((out-kind (%capture-kind output :output))
          (err-kind (cond (discard-stderr nil)
-                         (error-output-p (process-protocol:normalize-capture error-output :error-output))
-                         (error-p (process-protocol:normalize-capture error :error))
+                         (error-output-p (%capture-kind error-output :error-output))
+                         (error-p (%capture-kind error :error))
                          (t :octets)))
+         (encoding (cond (external-format-p (%encoding external-format))
+                         ;; The locale is read only when text is encoded or decoded.
+                         ((or (eq out-kind :string) (eq err-kind :string)
+                              (stringp input)
+                              (and (streamp input)
+                                   (not (subtypep (stream-element-type input) '(unsigned-byte 8)))))
+                          (%default-external-format command))))
          (pipes (%pipe-capture-p))
          (temps '())
          (handle nil)
@@ -841,7 +864,7 @@ A launch error is wrapped as PROCESS-ERROR naming COMMAND."
          (finished nil))
     (multiple-value-bind (cmd env-keys) (%command-and-env command shell env env-mode directory)
       (unwind-protect
-           (let* ((octets (%input-octets input encoding))
+           (let* ((octets (%input-octets (%stdio-spec input) encoding))
                   ;; With pipes, octets go to stdin through a pipe: no file
                   ;; holds them (process-protocol#29).
                   (fed (and pipes (typep octets 'octets)))
@@ -852,12 +875,16 @@ A launch error is wrapped as PROCESS-ERROR naming COMMAND."
                                (push path temps)
                                (%write-octets octets path)))
                             (t octets)))
-                  (out-file (when (and out-kind (not pipes))
+                  (out-file (when (and (%captured-p out-kind) (not pipes))
                               (car (push (%temp-file "process-out") temps))))
-                  (err-file (when (and err-kind (not pipes))
+                  (err-file (when (and (%captured-p err-kind) (not pipes))
                               (car (push (%temp-file "process-err") temps))))
-                  (info (let ((out-spec (if (and pipes out-kind) :stream out-file))
-                              (err-spec (if (and pipes err-kind) :stream err-file)))
+                  (info (let ((out-spec (cond ((eq out-kind :inherit) :interactive)
+                                              ((and pipes out-kind) :stream)
+                                              (t out-file)))
+                              (err-spec (cond ((eq err-kind :inherit) :interactive)
+                                              ((and pipes err-kind) :stream)
+                                              (t err-file))))
                           (apply #'%launch command cmd in out-spec err-spec directory env-keys
                                  (when pipes (list :element-type '(unsigned-byte 8))))))
                   ;; Drain before anything can block: a full pipe stalls the child.
@@ -900,17 +927,22 @@ A launch error is wrapped as PROCESS-ERROR naming COMMAND."
 (defmethod process-protocol:backend-launch
     ((backend uiop-process-backend) command
      &key input output (error-output nil error-output-p) error directory env
-       (env-mode :merge) shell element-type (external-format :utf-8) process-group)
+       (env-mode :merge) shell element-type (external-format nil external-format-p) process-group)
   (declare (ignore backend))
   (when process-group (%check-group-request command input))
-  (let ((element-type (process-protocol:normalize-element-type element-type))
-        (error-output (if error-output-p error-output error)))
+  (let* ((element-type (process-protocol:normalize-element-type element-type))
+         (error-output (if error-output-p error-output error))
+         (external-format (cond (external-format-p external-format)
+                                ;; The locale is read only for character streams.
+                                ((subtypep element-type 'character)
+                                 (%default-external-format command)))))
     (multiple-value-bind (cmd env-keys) (%command-and-env command shell env env-mode directory)
       (%make-handle
        command
-       (%launch command cmd (or input :stream) (or output :stream) (or error-output :stream)
-                directory env-keys
-                :element-type element-type :external-format external-format)
+       (apply #'%launch command cmd (%stdio-spec (or input :stream)) (%stdio-spec (or output :stream)) (%stdio-spec (or error-output :stream))
+              directory env-keys
+              :element-type element-type
+              (when external-format (list :external-format external-format)))
        process-group))))
 
 (defmethod process-protocol:process-wait ((handle uiop-process-handle) &key timeout)
@@ -937,6 +969,10 @@ A launch error is wrapped as PROCESS-ERROR naming COMMAND."
 
 (defmethod process-protocol:backend-supports-p
     ((backend uiop-process-backend) (capability (eql :output-limit)))
+  t)
+
+(defmethod process-protocol:backend-supports-p
+    ((backend uiop-process-backend) (capability (eql :inherit-stdio)))
   t)
 
 (defmethod process-protocol:process-alive-p ((handle uiop-process-handle))

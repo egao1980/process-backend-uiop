@@ -87,3 +87,76 @@
       (when sleeper (%kill-pid sleeper))
       (when (and reader (stack-concurrency:thread-alive-p reader))
         (ignore-errors (stack-concurrency:join-thread reader :timeout 30))))))
+
+;;; :inherit stdio (#62, process-protocol 0.15.0)
+
+(deftest inherit-stdio-supported
+  (ok (process-protocol:supports-p :inherit-stdio)))
+
+(deftest run-inherit-returns-nil-streams
+  (with-programs ("true")
+    (multiple-value-bind (code out err)
+        (process-protocol:run '("true") :input :inherit :output :inherit :error-output :inherit)
+      (ok (eql 0 code))
+      (ok (null out) "inherited stdout captures nothing")
+      (ok (null err) "inherited stderr captures nothing"))
+    (multiple-value-bind (code out err)
+        (process-protocol:run '("true") :output :string :error-output :inherit)
+      (ok (eql 0 code))
+      (ok (equal "" out))
+      (ok (null err)))))
+
+(deftest launch-inherit-has-no-streams
+  (with-programs ("true")
+    (let ((h (process-protocol:launch '("true") :input :inherit :output :inherit
+                                                :error-output :inherit)))
+      (ok (eql 0 (process-protocol:wait h :timeout 30)))
+      (ok (null (process-protocol:process-stdin h)))
+      (ok (null (process-protocol:process-stdout h)))
+      (ok (null (process-protocol:process-stderr h))))))
+
+#-(or win32 windows)
+(deftest process-group-refuses-inherit-stdin
+  (when (process-protocol:supports-p :process-group)
+    (ok (signals (process-protocol:run '("true") :input :inherit :process-group t)
+                 'process-protocol:process-group-error))))
+
+(defun %sh-quote (string)
+  (format nil "'~{~a~^'\\''~}'" (uiop:split-string string :separator "'")))
+
+(defun %pty-argv (argv)
+  "ARGV run by script(1) on a new pty, or NIL where script is missing."
+  (cond ((not (find-program "script")) nil)
+        ((uiop:os-macosx-p) (list* "script" "-q" "/dev/null" argv))
+        ((uiop:os-unix-p)
+         (list "script" "-qec" (format nil "~{~a~^ ~}" (mapcar #'%sh-quote argv)) "/dev/null"))))
+
+(defun %tty-probe-argv (input)
+  "A child image that runs `test -t 0` through this backend with :INPUT INPUT
+and prints RESULT TTY or RESULT NOTTY."
+  (append (process-protocol:fresh-image-command)
+          (loop for form in
+                (list (%asdf-load-form)
+                      (format nil "(asdf:initialize-source-registry '~s)" (%registry-form))
+                      "(let ((*standard-output* (make-broadcast-stream)) (*error-output* (make-broadcast-stream))) (asdf:load-system \"process-backend-uiop\"))"
+                      (format nil "(let ((out (nth-value 1 (process-protocol:run '(\"sh\" \"-c\" \"if [ -t 0 ]; then echo TTY; else echo NOTTY; fi\") :input ~s :output :string)))) (format t \"RESULT ~~a~~%\" (string-trim '(#\\Newline #\\Return) out)) (finish-output) (uiop:quit 0))"
+                              input))
+                append (list "--eval" form))))
+
+(defun %tty-probe (input)
+  "RESULT line of %TTY-PROBE-ARGV for INPUT run on a pty, or NIL."
+  (let ((argv (%pty-argv (%tty-probe-argv input))))
+    (when argv
+      (let* ((out (nth-value 1 (process-protocol:run argv :output :string :timeout 120)))
+             (start (search "RESULT " out)))
+        (and start
+             (string-trim '(#\Newline #\Return #\Space)
+                          (subseq out (+ start 7) (position #\Newline out :start start))))))))
+
+#-(or win32 windows)
+(deftest inherit-stdin-on-a-pty-is-a-tty
+  (if (and (process-protocol:fresh-image-command) (find-program "script"))
+      (progn
+        (ok (equal "TTY" (%tty-probe :inherit)) "the child sees the pty as its stdin")
+        (ok (equal "NOTTY" (%tty-probe nil)) "control: no :inherit, no terminal"))
+      (skip "needs script(1) and a fresh-image command")))
