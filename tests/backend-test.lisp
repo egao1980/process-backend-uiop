@@ -611,6 +611,17 @@ Yields NIL when this Lisp cannot set a variable."
       (ok (equal "é" out) "the split character is dropped")
       (ok (equal '(:output) truncated)))))
 
+(deftest output-limit-string-cut-mid-utf-16-code-unit
+  (with-programs ("cat")
+    ;; "ab" is four UTF-16LE octets: a cap of 3 splits the second code unit.
+    (multiple-value-bind (code out err truncated)
+        (process-protocol:run '("cat")
+                              :input (encoding-protocol:encode-to-octets "ab" :encoding :utf-16le)
+                              :output-limit 3 :output :string :external-format :utf-16le)
+      (declare (ignore code err))
+      (ok (equal "a" out) "the split code unit is dropped")
+      (ok (equal '(:output) truncated)))))
+
 #+(and sbcl (not (or win32 windows)))
 (deftest kill-after-wait-signals-nothing
   (with-programs ("true")

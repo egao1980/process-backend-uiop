@@ -23,9 +23,9 @@ UIOP backend for [`process-protocol`](https://github.com/egao1980/process-protoc
 - **`run :process-group t :timeout n`**: leaving `run` early (timeout, unwind) SIGKILLs the group / terminates the job (`taskkill /T` fallback), then reaps the child.
 - **`pid`**: `uiop:process-info-pid`, cached at launch. `supports-p`: `:pid` always, `:process-group` on SBCL and on Windows.
 
-OCI: `ghcr.io/egao1980/cl-systems/process-backend-uiop:0.7.0`
+OCI: `ghcr.io/egao1980/cl-systems/process-backend-uiop:0.7.1`
 
-- **`:output-limit`** (0.4.0): each drain thread keeps at most that many bytes, then closes its end of the pipe (the child gets SIGPIPE / EPIPE); file capture (ECL, ABCL, …) keeps the first bytes and kills the child once a file passes the limit. The fourth value of `run` lists the cut streams.
+- **`:output-limit`** (0.4.0): each drain thread keeps at most that many bytes, then closes its end of the pipe (the child gets SIGPIPE / EPIPE); file capture (ECL, ABCL, …) keeps the first bytes and kills the child once a file passes the limit. The fourth value of `run` lists the cut streams. With `:output :string` a character split by the cut is dropped, in any encoding (`encoding-protocol:decode-octets :incomplete :drop`, 0.7.1, #55).
 - **`:shell t`** takes a string only; a list signals `process-error` (#39).
 - **Batch files on Windows** (`.bat`, `.cmd`): the line goes to `cmd.exe /e:ON /v:OFF /d /c` with every argument quoted for cmd (`"` doubled, `%` neutralised), as Rust std does since CVE-2024-24576; an argument holding NUL, CR or LF signals `process-error` (#40).
 - **`kill` after the child was reaped** signals nothing: its pid may belong to another process. `kill :tree t` then signals the group only if it still had members at the reap (#40).

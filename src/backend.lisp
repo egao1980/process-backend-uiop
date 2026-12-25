@@ -581,20 +581,16 @@ PROCESS-PROTOCOL:NORMALIZE-CAPTURE (which refuses :INHERIT)."
 
 (defun %decode (octets kind encoding command &optional truncated)
   "Captured OCTETS as KIND: NIL → empty octets, :OCTETS → OCTETS, :STRING → decoded.
-TRUNCATED: OCTETS were cut at the output limit; a UTF-8 character split by the
-cut is dropped."
+TRUNCATED: OCTETS were cut at the output limit; a character split by the cut
+is dropped (any encoding)."
   (ecase kind
     ((nil) (%empty-octets))
     (:inherit nil)
     (:octets octets)
     (:string
-     (handler-case (encoding-protocol:decode-octets
-                    (if (and truncated (eq :utf-8 (encoding-protocol:find-encoding encoding)))
-                        ;; Other encodings: encoding-protocol#79 (#55).
-                        (subseq octets 0 (- (length octets)
-                                            (encoding-protocol:utf-8-incomplete-tail-length octets)))
-                        octets)
-                    :encoding encoding)
+     (handler-case (values (encoding-protocol:decode-octets
+                            octets :encoding encoding
+                            :incomplete (if truncated :drop :error)))
        (encoding-protocol:encoding-error (c)
          (%wrap command (format nil "cannot decode output as ~a" encoding) c))))))
 
