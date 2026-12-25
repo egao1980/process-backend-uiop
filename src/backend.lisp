@@ -564,20 +564,6 @@ and does not read) has its pipe closed under it."
         (ignore-errors (close stream :abort t)))
       (ignore-errors (stack-concurrency:join-thread thread :timeout 5)))))
 
-(defun %utf-8-whole (octets)
-  "OCTETS without a trailing UTF-8 sequence cut short."
-  (let* ((n (length octets))
-         (lead (loop for i from (1- n) downto (max 0 (- n 4))
-                     unless (= #b10 (ldb (byte 2 6) (aref octets i)))
-                       return i)))
-    (if (null lead)
-        octets
-        (let* ((b (aref octets lead))
-               (want (cond ((< b #x80) 1) ((= (ldb (byte 3 5) b) #b110) 2)
-                           ((= (ldb (byte 4 4) b) #b1110) 3) ((= (ldb (byte 5 3) b) #b11110) 4)
-                           (t 1))))
-          (if (< (- n lead) want) (subseq octets 0 lead) octets)))))
-
 (defun %stdio-spec (spec)
   "SPEC for UIOP: :INHERIT (process-protocol 0.15.0, #62) is UIOP's :INTERACTIVE,
 the parent's own descriptor as is."
@@ -603,8 +589,10 @@ cut is dropped."
     (:octets octets)
     (:string
      (handler-case (encoding-protocol:decode-octets
-                    (if (and truncated (member encoding '(:utf-8 :utf8)))
-                        (%utf-8-whole octets)
+                    (if (and truncated (eq :utf-8 (encoding-protocol:find-encoding encoding)))
+                        ;; Other encodings: encoding-protocol#79 (#55).
+                        (subseq octets 0 (- (length octets)
+                                            (encoding-protocol:utf-8-incomplete-tail-length octets)))
                         octets)
                     :encoding encoding)
        (encoding-protocol:encoding-error (c)
