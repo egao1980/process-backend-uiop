@@ -203,6 +203,20 @@ Yields NIL when this Lisp cannot set a variable."
             (ok (equal "inherited" (child-var *probe* :env '("FOO=1"))))
             (ok (equal "" (child-var *probe* :env (list (cons *probe* nil))))))))))
 
+;;; #54: where UIOP passes :environment (SBCL, Miser), its base is
+;;; process-protocol:environment, and no env(1) argv is added.
+(deftest env-merge-uses-environment-not-env-argv
+  (if (process-backend-uiop::%uiop-environment-p)
+      (multiple-value-bind (cmd keys)
+          (process-backend-uiop::%command-and-env '("true") nil '(("FOO" . "1")) :merge nil)
+        (ok (equal '("true") cmd) "no env(1) prefix")
+        (ok (member "FOO=1" (getf keys :environment) :test #'equal))
+        (ok (subsetp (remove-if (lambda (e) (eql 0 (search "FOO=" e)))
+                                (process-protocol:environment))
+                     (getf keys :environment) :test #'equal)
+            "the base is process-protocol:environment"))
+      (skip "this Lisp's UIOP drops :environment: env(1)")))
+
 (deftest env-replace
   (with-programs ("sh")
     (with-fixture (inherited inherited-probe)

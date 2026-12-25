@@ -198,16 +198,12 @@ pass a verbatim command line)."
                :command command
                :message "string command requires :shell t"))))))
 
-(defun %inherited-environment ()
-  "The parent environment as \"NAME=VALUE\" strings, or :UNSUPPORTED.
-Miser: MISER-SYS:ENVIRONMENT; the child gets :ENVIRONMENT through UIOP's
-LAUNCH-PROGRAM, which a Miser UIOP port older than 2026-12-24 drops (#47)."
-  #+miser (miser-sys:environment)
-  #-miser
-  (let ((environ #+sbcl (find-symbol "POSIX-ENVIRON" "SB-EXT") #-sbcl nil))
-    (if (and environ (fboundp environ))
-        (funcall environ)
-        :unsupported)))
+(defun %uiop-environment-p ()
+  "True when this Lisp's UIOP:LAUNCH-PROGRAM gives the child :ENVIRONMENT: SBCL,
+and Miser with a UIOP port from 2026-12-24 on (#47). CCL's UIOP drops it (#54),
+so the other Lisps go through env(1) on Unix."
+  #+(or sbcl miser) t
+  #-(or sbcl miser) nil)
 
 (defun %entry-name (entry)
   (if (consp entry)
@@ -216,7 +212,7 @@ LAUNCH-PROGRAM, which a Miser UIOP port older than 2026-12-24 drops (#47)."
                           (length entry)))))
 
 (defun %env-wrapper (env env-mode)
-  "env(1) argv prefix giving the child ENV / ENV-MODE (Unix, no environ access)."
+  "env(1) argv prefix giving the child ENV / ENV-MODE (Unix, a UIOP without :ENVIRONMENT)."
   (let* ((entries (process-protocol:merge-environment env :mode :replace
                                                           :case-insensitive nil))
          (unsets (remove-if (lambda (name) (assoc name entries :test #'string=))
@@ -272,22 +268,22 @@ ENV-MODE, #58), as env(1) and exec do."
       (%check-program-present cmd directory env env-mode))
     (if (and (null env) (eq env-mode :merge))
         (values cmd '())
-        (let ((base (%inherited-environment)))
-          (cond
-            ((listp base)
-             (values cmd
-                     (list :environment
-                           (process-protocol:environment-strings
-                            (process-protocol:merge-environment env :base base :mode env-mode)))))
-            ((process-protocol:windows-p)
-             (error 'process-protocol:process-error
-                    :command command
-                    :message (format nil ":env is not supported by this backend on ~a / Windows"
-                                     (lisp-implementation-type))))
-            (t
-             (values (append (%env-wrapper env env-mode)
-                             (if (stringp cmd) (list "/bin/sh" "-c" cmd) cmd))
-                     '())))))))
+        (cond
+          ((%uiop-environment-p)
+           (values cmd
+                   (list :environment
+                         (process-protocol:environment-strings
+                          (process-protocol:merge-environment
+                           env :base (process-protocol:environment) :mode env-mode)))))
+          ((process-protocol:windows-p)
+           (error 'process-protocol:process-error
+                  :command command
+                  :message (format nil ":env is not supported by this backend on ~a / Windows"
+                                   (lisp-implementation-type))))
+          (t
+           (values (append (%env-wrapper env env-mode)
+                           (if (stringp cmd) (list "/bin/sh" "-c" cmd) cmd))
+                   '()))))))
 
 ;;; Process groups (process-protocol 0.4.0)
 ;;;
