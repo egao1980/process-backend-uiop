@@ -17,10 +17,9 @@
  (:system "dissect" :version "1.0.0" :index-digest
   "sha256:64c43441ed71b129ec7972e9f62279bfdb0c781a1c95441e781be98732ad9c6b"
   :registry "https://ghcr.io" :lisps ("ccl"))
- (:system "encoding-protocol" :version "0.17.7" :index-digest
-  "sha256:addbb3aa3f13ae4e03eb0cbac48367edc9b8e28be3e591816fc585a8f1bad6e1"
-  :registry "https://ghcr.io" :source-digest
-  "sha256:78e00b5be384efdc250192cff431d2b045ac29e57ddac1a08e101791f67217c5")
+ (:system "encoding-protocol" :version "0.20.0" :index-digest
+  "sha256:70569ac7c6306abbdcbfb401a2997757f275812bda817fc74590596debab51ac"
+  :registry "https://ghcr.io")
  (:system "global-vars" :version "1.0.0" :index-digest
   "sha256:2ee2b7ba9d2cc298cb8d4556822c7aded9437e3ce080e1162f9da5c3a5ac0fd7"
   :registry "https://ghcr.io" :lisps ("ccl"))
@@ -51,7 +50,7 @@
 ;;; the project files this lock was resolved from
 (:inputs
  (("process-backend-uiop.asd"
-   "sha256:fdbac71c763b44bdf94cf848a0b516f14fd4942d2b260ff77f680cf26b0ecb4c")))
+   "sha256:4a1401f8075b3734048b8755f42952dab0bb829e19f7bf3fc4daf6dfb9a3af96")))
 ;;; the Lisps this lock was resolved for, with their features
 (:lisps
  (("sbcl" :features
