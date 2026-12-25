@@ -920,6 +920,20 @@ A launch error is wrapped as PROCESS-ERROR naming COMMAND."
         (%stop-feed feed feed-stream)
         (mapc #'uiop:delete-file-if-exists temps)))))
 
+(defun %attach-text-streams (handle encoding)
+  "Wrap HANDLE's octet pipes as ENCODING text streams (encoding-protocol, line
+ends untranslated). An encoding a text stream cannot take: kill and reap the
+child, close its pipes, then PROCESS-ERROR."
+  (handler-case
+      (setf (handle-text-streams% handle)
+            (mapcar (lambda (pipe)
+                      (when pipe (encoding-protocol:make-text-stream pipe :encoding encoding)))
+                    (list (%pipe-stdin handle) (%pipe-stdout handle) (%pipe-stderr handle))))
+    (encoding-protocol:encoding-error (c)
+      (%kill-and-reap handle)
+      (uiop:close-streams (handle-info handle))
+      (%wrap (handle-command handle) (format nil "cannot use encoding ~s for the pipes" encoding) c))))
+
 (defmethod process-protocol:backend-launch
     ((backend uiop-process-backend) command
      &key input output (error-output nil error-output-p) error directory env
@@ -928,18 +942,24 @@ A launch error is wrapped as PROCESS-ERROR naming COMMAND."
   (when process-group (%check-group-request command input))
   (let* ((element-type (process-protocol:normalize-element-type element-type))
          (error-output (if error-output-p error-output error))
-         (external-format (cond (external-format-p external-format)
-                                ;; The locale is read only for character streams.
-                                ((subtypep element-type 'character)
-                                 (%default-external-format command)))))
+         (text-p (subtypep element-type 'character))
+         ;; The locale is read only for character streams.
+         (encoding (when text-p
+                     (if (and external-format-p external-format)
+                         (%encoding external-format)
+                         (%default-external-format command)))))
     (multiple-value-bind (cmd env-keys) (%command-and-env command shell env env-mode directory)
-      (%make-handle
-       command
-       (apply #'%launch command cmd (%stdio-spec (or input :stream)) (%stdio-spec (or output :stream)) (%stdio-spec (or error-output :stream))
-              directory env-keys
-              :element-type element-type
-              (when external-format (list :external-format external-format)))
-       process-group))))
+      ;; Character pipes are octet pipes under encoding-protocol text streams, so
+      ;; the Lisp's own external formats do not limit them (#65).
+      (let ((handle (%make-handle
+                     command
+                     (%launch command cmd (%stdio-spec (or input :stream)) (%stdio-spec (or output :stream))
+                              (%stdio-spec (or error-output :stream))
+                              directory env-keys
+                              :element-type (if text-p '(unsigned-byte 8) element-type))
+                     process-group)))
+        (when text-p (%attach-text-streams handle encoding))
+        handle))))
 
 (defmethod process-protocol:process-wait ((handle uiop-process-handle) &key timeout)
   (check-type timeout (or null (real 0)))
@@ -975,24 +995,36 @@ A launch error is wrapped as PROCESS-ERROR naming COMMAND."
   ;; Reap at once when it exited, so the group check in %REAP sees the moment (#40).
   (null (process-protocol:process-exit-code handle)))
 
-(defmethod process-protocol:process-stdin ((handle uiop-process-handle))
+(defun %pipe-stdin (handle)
   ;; ECL can return the same two-way stream for both pipes. Closing
   ;; the wrapper invalidates stdout without delivering EOF to the child.
   (let* ((info (handle-info handle))
          (stream (uiop:process-info-input info)))
-        (if (and (typep stream 'two-way-stream) (eq stream (uiop:process-info-output info)))
-            (two-way-stream-output-stream stream)
-            stream)))
+    (if (and (typep stream 'two-way-stream) (eq stream (uiop:process-info-output info)))
+        (two-way-stream-output-stream stream)
+        stream)))
 
-(defmethod process-protocol:process-stdout ((handle uiop-process-handle))
+(defun %pipe-stdout (handle)
   (let* ((info (handle-info handle))
          (stream (uiop:process-info-output info)))
-        (if (and (typep stream 'two-way-stream) (eq stream (uiop:process-info-input info)))
-            (two-way-stream-input-stream stream)
-            stream)))
+    (if (and (typep stream 'two-way-stream) (eq stream (uiop:process-info-input info)))
+        (two-way-stream-input-stream stream)
+        stream)))
+
+(defun %pipe-stderr (handle)
+  (uiop:process-info-error-output (handle-info handle)))
+
+(defmethod process-protocol:process-stdin ((handle uiop-process-handle))
+  (let ((text (handle-text-streams% handle)))
+    (if text (first text) (%pipe-stdin handle))))
+
+(defmethod process-protocol:process-stdout ((handle uiop-process-handle))
+  (let ((text (handle-text-streams% handle)))
+    (if text (second text) (%pipe-stdout handle))))
 
 (defmethod process-protocol:process-stderr ((handle uiop-process-handle))
-  (uiop:process-info-error-output (handle-info handle)))
+  (let ((text (handle-text-streams% handle)))
+    (if text (third text) (%pipe-stderr handle))))
 
 (defmethod process-protocol:process-exit-code ((handle uiop-process-handle))
   (or (handle-exit-code% handle)
