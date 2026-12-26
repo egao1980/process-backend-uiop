@@ -91,6 +91,16 @@
                (ok (eq :eof (read-line (process-protocol:process-stdout handle) nil :eof))))
           (process-protocol:process-wait handle))))))
 
+(deftest launch-line-ends-ignore-the-locale
+  ;; #69: under a CR LF locale (Windows) the pipes still translate nothing.
+  (with-programs ("printf")
+    (locale-protocol:with-locale-parameters (:encoding :gb18030 :line-end :crlf)
+      (let ((handle (process-protocol:launch '("printf" "a\\r\\n") :output :stream)))
+        (unwind-protect
+             (ok (equal (format nil "a~C" #\Return)
+                        (read-line (process-protocol:process-stdout handle))))
+          (process-protocol:process-wait handle))))))
+
 (deftest explicit-gb18030-launch-stderr
   (with-programs ("sh")
     (let ((handle (process-protocol:launch
