@@ -92,25 +92,24 @@ component, any case."
 
 (defun %windows-cmd-command (command)
   "COMMAND (a list argv) in the form UIOP should launch on Windows: for cmd.exe
-with a /C or /K switch, (PROGRAM . LINE) where LINE is the switches up to it
-\(C-runtime quoted) and the remaining arguments, space-joined, in one pair of
-quotes, verbatim; any other COMMAND unchanged. (A PROGRAM containing a space or
-a quote is left unchanged too: CreateProcess would get it unquoted.)"
+with a /C or /K switch, the switches up to it and the remaining arguments,
+space-joined, as one verbatim line (%CMD-LAUNCH-FORM); any other COMMAND, or one
+this Lisp cannot launch that way, unchanged. (A PROGRAM containing a space or a
+quote is left unchanged too: CreateProcess would get it unquoted.)"
   (let* ((program (first command))
          (args (rest command))
          (switch (position-if (lambda (a)
                                 (and (stringp a)
                                      (or (string-equal a "/c") (string-equal a "/k"))))
                               args)))
-    (if (and (stringp program)
+    (or (and (stringp program)
              (every #'stringp args)
              switch
              (%cmd-program-p program)
-             (not (find-if (lambda (c) (find c '(#\Space #\Tab #\"))) program)))
-        (cons program
-              (format nil "~{~a ~}\"~{~a~^ ~}\""
-                      (mapcar #'%windows-quote (subseq args 0 (1+ switch)))
-                      (subseq args (1+ switch))))
+             (not (find-if (lambda (c) (find c '(#\Space #\Tab #\"))) program))
+             (%cmd-launch-form program
+                               (mapcar #'%windows-quote (subseq args 0 (1+ switch)))
+                               (format nil "~{~a~^ ~}" (subseq args (1+ switch)))))
         command)))
 
 ;;; Batch files (#40): CreateProcess runs a .bat / .cmd through cmd.exe, which
@@ -159,8 +158,9 @@ ignoring trailing dots and spaces (Windows drops them)."
                "\\System32\\cmd.exe"))
 
 (defun %windows-batch-command (command)
-  "COMMAND (a list argv whose program is a batch file) as (CMD.EXE . LINE) for
-UIOP, or PROCESS-ERROR when an argument cannot be passed safely."
+  "COMMAND (a list argv whose program is a batch file) as cmd.exe with one
+verbatim line for UIOP, NIL when this Lisp cannot launch that, or PROCESS-ERROR
+when an argument cannot be passed safely."
   (loop for arg in command
         for i from 0
         do (unless (stringp arg)
@@ -169,9 +169,8 @@ UIOP, or PROCESS-ERROR when an argument cannot be passed safely."
              (%batch-refuse command i "it holds NUL, CR or LF")))
   (when (find #\" (first command))
     (%batch-refuse command 0 "it holds a double quote"))
-  (cons (%cmd-exe)
-        (format nil "/e:ON /v:OFF /d /c \"~{~a~^ ~}\""
-                (mapcar #'%batch-quote command))))
+  (%cmd-launch-form (%cmd-exe) '("/e:ON" "/v:OFF" "/d" "/c")
+                    (format nil "~{~a~^ ~}" (mapcar #'%batch-quote command))))
 
 (defun %plain-batch-argument-p (arg)
   "True when ARG holds nothing cmd.exe treats specially (for Lisps that cannot
@@ -194,16 +193,14 @@ pass a verbatim command line)."
           ((not (process-protocol:windows-p)) command)
           ((and (stringp (first command)) (%batch-program-p (first command)))
            (cond
-             ((%verbatim-command-line-p) (%windows-batch-command command))
-             ((every (lambda (a) (and (stringp a) (%plain-batch-argument-p a))) (rest command))
-              command)
+             ((%windows-batch-command command))
+             ((every #'%plain-batch-argument-p (rest command)) command)
              (t
               (error 'process-protocol:process-error
                      :command command
                      :message (format nil "batch file arguments with cmd.exe syntax are not supported on ~a"
                                       (lisp-implementation-type))))))
-          ((%verbatim-command-line-p) (%windows-cmd-command command))
-          (t command)))
+          (t (%windows-cmd-command command))))
        (string
         (error 'process-protocol:process-error
                :command command
@@ -388,7 +385,20 @@ CONTINUE restart (REPORT) that calls CHILD-FN. WHAT names the operation."
 (defconstant +sigkill+ 9)
 
 (defun %kill-child (handle force)
-  (uiop:terminate-process (handle-info handle) :urgent force))
+  "Stop HANDLE's direct child. One that exited meanwhile is no error: Windows
+refuses to end a process that is already ending, and Miser reports that (#49).
+Windows: always forced. UIOP's taskkill without /f does nothing to a console
+program, and UIOP ignores that it failed (#75)."
+  (let ((info (handle-info handle))
+        (urgent (or force (uiop:os-windows-p))))
+    (unless urgent (%await-exec handle))
+    (handler-bind ((error (lambda (c)
+                            (declare (ignore c))
+                            (when (loop repeat 20
+                                        thereis (not (uiop:process-alive-p info))
+                                        do (sleep 0.01))
+                              (return-from %kill-child)))))
+      (uiop:terminate-process info :urgent urgent))))
 
 (defun %kill-live-child (handle force)
   "Kill HANDLE's direct child unless it was reaped: after the reap its pid may
@@ -463,6 +473,7 @@ A refused signal is a PROCESS-SIGNAL-ERROR (#46)."
       (unless (typep pid '(integer 1))
         (error 'process-protocol:process-not-supported
                :message "child signal delivery needs a known child pid"))
+      (%await-exec handle)
       (handler-case (process-protocol:signal-pid pid signum)
         (process-protocol:process-signal-error (c)
           (%signal-failed handle signum (process-protocol:process-error-message c)))))))
@@ -736,7 +747,9 @@ Unix, :PROCESS-GROUP T: at the reap, note whether the group still has members;
 an empty group's id may be reused, so a later tree kill must not signal it (#40)."
   (flet ((reap ()
            (or (handle-exit-code% handle)
-               (let ((code (uiop:wait-process (handle-info handle))))
+               (let ((code (progn
+                             (%await-exit (handle-info handle) (handle-pid handle))
+                             (uiop:wait-process (handle-info handle)))))
                  (when (and (handle-process-group-p handle) (handle-pid handle)
                             (not (process-protocol:windows-p)))
                    (setf (handle-group-alive% handle)

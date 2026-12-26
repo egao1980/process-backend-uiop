@@ -127,6 +127,21 @@ JobObjectBasicProcessIdList = 3)."
                                            (sb-alien:unsigned 32)))
           handle milliseconds)))
 
+(defun %await-exit (info pid)
+  "Wait until INFO's child, process PID, has exited and SBCL has noted it.
+SBCL's own PROCESS-WAIT reads the process handle and then waits on it, while a
+status check in any other thread closes the handle of an exited child. The wait
+can then be on a handle value Windows has given to another object: it never
+ends (#60). So wait on a handle of our own."
+  (let ((process (and pid (%open-for-wait pid))))
+    (unwind-protect
+         ;; Alive after the open: SBCL still held its handle, so PID was not reused.
+         (when (and process (uiop:process-alive-p info))
+           (loop until (%wait-for-object process 100))
+           ;; Notes the exit and closes SBCL's handle: WAIT-PROCESS returns at once.
+           (uiop:process-alive-p info))
+      (when process (%close-handle process)))))
+
 (defun %end-job (job &optional (timeout 10))
   "Terminate JOB, then wait up to TIMEOUT seconds until every process in it is
 gone. TerminateJobObject returns at once; until the processes exit they hold
