@@ -385,7 +385,17 @@ CONTINUE restart (REPORT) that calls CHILD-FN. WHAT names the operation."
 (defconstant +sigkill+ 9)
 
 (defun %kill-child (handle force)
-  (uiop:terminate-process (handle-info handle) :urgent force))
+  "Stop HANDLE's direct child. One that exited meanwhile is no error: Windows
+refuses to end a process that is already ending, and Miser reports that (#49)."
+  (let ((info (handle-info handle)))
+    (handler-bind ((error (lambda (c)
+                            (declare (ignore c))
+                            (when (loop repeat 20
+                                        thereis (not (uiop:process-alive-p info))
+                                        do (sleep 0.01))
+                              (return-from %kill-child)))))
+      (progn (unless force (%await-exec handle))
+        (uiop:terminate-process info :urgent force)))))
 
 (defun %kill-live-child (handle force)
   "Kill HANDLE's direct child unless it was reaped: after the reap its pid may
@@ -460,6 +470,7 @@ A refused signal is a PROCESS-SIGNAL-ERROR (#46)."
       (unless (typep pid '(integer 1))
         (error 'process-protocol:process-not-supported
                :message "child signal delivery needs a known child pid"))
+      (%await-exec handle)
       (handler-case (process-protocol:signal-pid pid signum)
         (process-protocol:process-signal-error (c)
           (%signal-failed handle signum (process-protocol:process-error-message c)))))))

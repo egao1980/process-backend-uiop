@@ -151,6 +151,22 @@
           (process-protocol:kill h :tree t :force t)
           (reap h))))))
 
+(deftest kill-right-after-launch-ends-the-child
+  ;; #72: on CCL the TERM was lost before the child's exec, and WAIT blocked.
+  (with-programs ("cat")
+    (flet ((ends-p (stop)
+             (let ((h (process-protocol:launch '("cat"))))
+               (funcall stop h)
+               (unwind-protect
+                    (handler-case (progn (process-protocol:wait h :timeout 5) t)
+                      (process-protocol:process-timeout-error () nil))
+                 (process-protocol:kill h :force t)
+                 (process-protocol:wait h :timeout 5)))))
+      (ok (loop repeat 20 always (ends-p #'process-protocol:kill)) "kill")
+      (with-signal-delivery
+        (ok (loop repeat 20 always (ends-p (lambda (h) (process-protocol:kill h :signal :term))))
+            "kill :signal :term")))))
+
 (deftest signal-after-wait-signals-nothing
   ;; 999 is no signal: kill(2) would fail with EINVAL, so T shows nothing was sent.
   (with-signal-delivery

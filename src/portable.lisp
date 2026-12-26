@@ -71,6 +71,16 @@ new group."
   #+(or ccl ecl) t
   #-(or ccl ecl) nil)
 
+(defun %await-exec (handle)
+  "CCL: hold a signal until HANDLE's child is 50 ms old. The forked child keeps
+the Lisp's own signal handlers until exec(2), and they swallow the signal (#72).
+CCL does not tell when the exec is done, so this is a delay."
+  (declare (ignorable handle))
+  #+ccl (let ((age (/ (- (get-internal-real-time) (handle-launch-time handle))
+                      internal-time-units-per-second)))
+          (when (< age 1/20) (sleep (- 1/20 age))))
+  nil)
+
 ;;; Windows: command lines for cmd.exe and batch files, which must reach it as
 ;;; written (#17, #40).
 
