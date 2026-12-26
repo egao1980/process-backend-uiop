@@ -325,7 +325,7 @@ ENV-MODE, #58), as env(1) and exec do."
 
 (defun %make-handle (command info process-group)
   "A handle for INFO. With PROCESS-GROUP on Unix, verify the child leads its group."
-  (let* ((pid (%info-pid info))
+  (let* ((pid (%child-pid info))
          (handle (make-instance 'uiop-process-handle
                                 :command command :info info :pid pid
                                 :process-group (and process-group t))))
@@ -334,7 +334,7 @@ ENV-MODE, #58), as env(1) and exec do."
         ;; -1: already gone (ESRCH); nothing escaped the group then.
         (unless (or (eql pgid -1) (eql pgid pid))
           (%kill-child handle t)
-          (uiop:wait-process info)
+          (%child-wait info)
           (%group-error command (format nil "the child (pid ~a) is in process group ~a, not its own"
                                         pid pgid)
                         handle))))
@@ -395,10 +395,10 @@ program, and UIOP ignores that it failed (#75)."
     (handler-bind ((error (lambda (c)
                             (declare (ignore c))
                             (when (loop repeat 20
-                                        thereis (not (uiop:process-alive-p info))
+                                        thereis (not (%child-alive-p info))
                                         do (sleep 0.01))
                               (return-from %kill-child)))))
-      (uiop:terminate-process info :urgent urgent))))
+      (%child-kill info urgent))))
 
 (defun %kill-live-child (handle force)
   "Kill HANDLE's direct child unless it was reaped: after the reap its pid may
@@ -431,7 +431,7 @@ new process leads a group with that id (#46). Once false it stays false."
        (%end-handle-job handle))
       ((process-protocol:windows-p)
        ;; Parent pids are walked now: only while the child runs is its pid ours.
-       (when (uiop:process-alive-p (handle-info handle))
+       (when (%child-alive-p (handle-info handle))
          (uiop:run-program (list "taskkill" "/T" "/F" "/PID" (princ-to-string pid))
                            :output nil :error-output nil :ignore-error-status t)))
       ((%group-signal-supported-p)
@@ -749,7 +749,7 @@ an empty group's id may be reused, so a later tree kill must not signal it (#40)
            (or (handle-exit-code% handle)
                (let ((code (progn
                              (%await-exit (handle-info handle) (handle-pid handle))
-                             (uiop:wait-process (handle-info handle)))))
+                             (%child-wait (handle-info handle)))))
                  (when (and (handle-process-group-p handle) (handle-pid handle)
                             (not (process-protocol:windows-p)))
                    (setf (handle-group-alive% handle)
@@ -776,7 +776,7 @@ still running. OVER-LIMIT (NIL or a function): when it returns true the child
   (let ((info (handle-info handle))
         (code nil))
     (when (%poll-until (lambda ()
-                         (cond ((not (uiop:process-alive-p info))
+                         (cond ((not (%child-alive-p info))
                                 (setf code (%reap handle))
                                 t)
                                ((and over-limit (funcall over-limit))
@@ -799,7 +799,7 @@ CONTINUE each time it passes. OVER-LIMIT: see %WAIT-UNTIL."
   "Kill HANDLE (its tree when launched with :PROCESS-GROUP T) and reap it."
   (let ((info (handle-info handle)))
     (cond ((handle-process-group-p handle) (%kill-tree handle t))
-          ((uiop:process-alive-p info) (%kill-child handle t)))
+          ((%child-alive-p info) (%kill-child handle t)))
     (%reap handle)))
 
 ;;; Protocol methods
@@ -850,7 +850,7 @@ A launch error is wrapped as PROCESS-ERROR naming COMMAND."
   (handler-case
       (with-chdir-retry (directory)
         (with-private-std-handles (in out err)
-          (apply #'uiop:launch-program cmd
+          (apply #'%child-start cmd
                  :input in :output out :error-output err
                  (append keys
                          (when directory (list :directory directory))
@@ -910,12 +910,12 @@ A launch error is wrapped as PROCESS-ERROR naming COMMAND."
                           (apply #'%launch command cmd in out-spec err-spec directory env-keys
                                  (when pipes (list :element-type '(unsigned-byte 8))))))
                   ;; Drain before anything can block: a full pipe stalls the child.
-                  (out-drain (when pipes (%start-drain (uiop:process-info-output info)
+                  (out-drain (when pipes (%start-drain (%child-stdout info)
                                                        output-limit)))
-                  (err-drain (when pipes (%start-drain (uiop:process-info-error-output info)
+                  (err-drain (when pipes (%start-drain (%child-stderr info)
                                                        output-limit))))
              (when fed
-               (setf feed-stream (uiop:process-info-input info)
+               (setf feed-stream (%child-stdin info)
                      feed (%start-feed feed-stream octets)))
              (setf handle (%make-handle command info process-group))
              ;; One deadline for the child and both pipes (#19).
@@ -965,7 +965,7 @@ pipes, then PROCESS-ERROR."
                       (text-stream (%pipe-stderr handle) :input)))
         (encoding-protocol:encoding-error (c)
           (%kill-and-reap handle)
-          (uiop:close-streams (handle-info handle))
+          (%child-close-streams (handle-info handle))
           (%wrap (handle-command handle) (format nil "cannot use encoding ~s for the pipes" encoding) c))))))
 
 (defmethod process-protocol:backend-launch
@@ -1030,20 +1030,20 @@ pipes, then PROCESS-ERROR."
   ;; ECL can return the same two-way stream for both pipes. Closing
   ;; the wrapper invalidates stdout without delivering EOF to the child.
   (let* ((info (handle-info handle))
-         (stream (uiop:process-info-input info)))
-    (if (and (typep stream 'two-way-stream) (eq stream (uiop:process-info-output info)))
+         (stream (%child-stdin info)))
+    (if (and (typep stream 'two-way-stream) (eq stream (%child-stdout info)))
         (two-way-stream-output-stream stream)
         stream)))
 
 (defun %pipe-stdout (handle)
   (let* ((info (handle-info handle))
-         (stream (uiop:process-info-output info)))
-    (if (and (typep stream 'two-way-stream) (eq stream (uiop:process-info-input info)))
+         (stream (%child-stdout info)))
+    (if (and (typep stream 'two-way-stream) (eq stream (%child-stdin info)))
         (two-way-stream-input-stream stream)
         stream)))
 
 (defun %pipe-stderr (handle)
-  (uiop:process-info-error-output (handle-info handle)))
+  (%child-stderr (handle-info handle)))
 
 (defmethod process-protocol:process-stdin ((handle uiop-process-handle))
   (let ((text (handle-text-streams% handle)))
@@ -1059,7 +1059,7 @@ pipes, then PROCESS-ERROR."
 
 (defmethod process-protocol:process-exit-code ((handle uiop-process-handle))
   (or (handle-exit-code% handle)
-      (unless (uiop:process-alive-p (handle-info handle))
+      (unless (%child-alive-p (handle-info handle))
         (%reap handle))))
 
 (use-uiop-process-backend)

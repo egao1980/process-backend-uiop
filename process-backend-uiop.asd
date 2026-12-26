@@ -1,5 +1,5 @@
 (defsystem "process-backend-uiop"
-  :version "0.9.1"
+  :version "0.9.2"
   :description "UIOP backend for process-protocol"
   :author "Nikolai Matiushev"
   :license "MIT"
@@ -13,6 +13,8 @@
                (:file "replacing-stream")
                (:file "sbcl-unix" :if-feature (:and :sbcl (:not (:or :win32 :windows))))
                (:file "sbcl-windows" :if-feature (:and :sbcl (:or :win32 :windows)))
+               (:file "child")
+               (:file "abcl" :if-feature :abcl)
                (:file "portable")
                (:file "backend"))
   :in-order-to ((test-op (test-op "process-backend-uiop/tests"))))
