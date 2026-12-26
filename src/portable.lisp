@@ -71,12 +71,20 @@ new group."
   #+(or ccl ecl) t
   #-(or ccl ecl) nil)
 
-;;; Windows: Lisps whose CreateProcess takes UIOP's command line verbatim, so
-;;; cmd.exe and batch command lines can be built here (#17, #40).
+;;; Windows: command lines for cmd.exe and batch files, which must reach it as
+;;; written (#17, #40).
 
-(defun %verbatim-command-line-p ()
-  #+(or sbcl ecl clasp) t
-  #-(or sbcl ecl clasp) nil)
+(defun %cmd-launch-form (program switches line)
+  "What UIOP launches to run LINE, verbatim, with cmd.exe PROGRAM and SWITCHES (the
+last: /C or /K), or NIL when this Lisp cannot."
+  (declare (ignorable program switches line))
+  ;; UIOP's dotted command goes to CreateProcess as it is.
+  #+(or sbcl ecl clasp) (cons program (format nil "~{~a ~}\"~a\"" switches line))
+  ;; A string runs as cmd.exe /d /s /c "LINE" (#49). /e:ON and /v:OFF are what cmd
+  ;; does unless the registry says otherwise.
+  #+miser (when (subsetp switches '("/d" "/s" "/c" "/e:ON" "/v:OFF") :test #'string-equal)
+            line)
+  #-(or sbcl ecl clasp miser) nil)
 
 (defun %info-pid (info)
   "INFO's process id. ABCL: Process.pid() (Java 9+); UIOP's PROCESS-INFO-PID
