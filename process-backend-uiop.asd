@@ -29,6 +29,7 @@
                (:file "backend-test")
                (:file "tree-test")
                (:file "signal-test")
+               (:file "ctrl-break-test")
                (:file "inherit-test")
                (:file "directory-test")
                (:file "encoding-test"))

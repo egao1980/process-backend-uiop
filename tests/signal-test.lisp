@@ -204,19 +204,3 @@
              (ok (process-protocol:alive-p h) "the child still runs"))
         (process-protocol:kill h :force t :tree group)
         (reap h)))))
-
-(deftest windows-signal-delivery-unsupported
-  (if (not (windows-p))
-      (skip "Windows only")
-      (with-programs ("sleep")
-        (let ((h (process-protocol:launch '("sleep" "30") :process-group t)))
-          (unwind-protect
-               (progn
-                 (ok (signals (process-protocol:kill h :signal :break :tree t)
-                              'process-protocol:process-not-supported))
-                 (ok (signals (process-protocol:kill h :signal :break)
-                              'process-protocol:process-not-supported))
-                 (ok (process-protocol:alive-p h)
-                     "a refused signal leaves the child running"))
-            (process-protocol:kill h :tree t :force t)
-            (reap h))))))
