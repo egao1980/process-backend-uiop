@@ -52,6 +52,8 @@ directory is the user's own)."
   (defun %end-handle-job (handle)
     (declare (ignore handle))
     nil)
+  (defun %await-exit (info pid)
+    (declare (ignore info pid)))
 
   (defun %call-with-private-std-handles (specs thunk)
     (declare (ignore specs))

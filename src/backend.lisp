@@ -736,7 +736,9 @@ Unix, :PROCESS-GROUP T: at the reap, note whether the group still has members;
 an empty group's id may be reused, so a later tree kill must not signal it (#40)."
   (flet ((reap ()
            (or (handle-exit-code% handle)
-               (let ((code (uiop:wait-process (handle-info handle))))
+               (let ((code (progn
+                             (%await-exit (handle-info handle) (handle-pid handle))
+                             (uiop:wait-process (handle-info handle)))))
                  (when (and (handle-process-group-p handle) (handle-pid handle)
                             (not (process-protocol:windows-p)))
                    (setf (handle-group-alive% handle)
