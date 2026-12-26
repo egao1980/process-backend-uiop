@@ -433,43 +433,39 @@ new process leads a group with that id (#46). Once false it stays false."
 ;;; Explicit child signals (process-protocol 0.13.0, #42)
 ;;;
 ;;; PROCESS-SEND-SIGNAL is separate from PROCESS-KILL so older backends never
-;;; receive an explicit signal through extra keywords to KILL. Unix SBCL, ECL
-;;; and CCL send the numeric signal with kill(2); SBCL sends :tree t to the
+;;; receive an explicit signal through extra keywords to KILL. A direct child
+;;; gets it from PROCESS-PROTOCOL:SIGNAL-PID (#68); SBCL sends :tree t to the
 ;;; group with killpg(2), reusing the launch-time group check and the reap-time
 ;;; group lifetime (#40). UIOP / SBCL cannot start a Windows child in a new
 ;;; console process group, so Windows signals PROCESS-NOT-SUPPORTED rather
 ;;; than falling back to termination.
 
-(defun %require-signal-support ()
-  (unless (%signal-delivery-supported-p)
-    (error 'process-protocol:process-not-supported
-           :message "child signal delivery is unsupported on this platform")))
-
-(defun %check-signal-status (handle signum target status)
-  "Signal PROCESS-SIGNAL-ERROR for a failed delivery STATUS (%KILL-STATUS) other
-than :GONE, with a CONTINUE restart that returns without sending (#46)."
-  (when (and status (not (eq status :gone)))
-    (restart-case
-        (error 'process-protocol:process-signal-error
-               :signum signum :command (handle-command handle)
-               :message (format nil "~A of signal ~D failed~@[ (errno ~D)~]"
-                                target signum (and (integerp status) status)))
-      (continue ()
-        :report "Return without sending the signal."
-        nil)))
-  status)
+(defun %signal-failed (handle signum message)
+  "PROCESS-SIGNAL-ERROR for HANDLE, with a CONTINUE restart that returns without
+sending (#46)."
+  (restart-case
+      (error 'process-protocol:process-signal-error
+             :signum signum :command (handle-command handle) :message message)
+    (continue ()
+      :report "Return without sending the signal."
+      nil)))
 
 (defun %signal-live-child (handle signum)
   "Send SIGNUM to HANDLE's direct child unless it was reaped: after the reap its
 pid may belong to another process (#40). Checking reaps an exited child.
-A failed kill(2) other than ESRCH signals PROCESS-SIGNAL-ERROR (#46)."
-  (%require-signal-support)
+A refused signal is a PROCESS-SIGNAL-ERROR (#46)."
+  ;; SIGNAL-PID would end a Windows child for :TERM: no fallback to that here.
+  (when (uiop:os-windows-p)
+    (error 'process-protocol:process-not-supported
+           :message "child signal delivery is unsupported on this platform"))
   (unless (process-protocol:process-exit-code handle)
     (let ((pid (handle-pid handle)))
       (unless (typep pid '(integer 1))
         (error 'process-protocol:process-not-supported
                :message "child signal delivery needs a known child pid"))
-      (%check-signal-status handle signum "kill(2)" (%send-pid-signal pid signum)))))
+      (handler-case (process-protocol:signal-pid pid signum)
+        (process-protocol:process-signal-error (c)
+          (%signal-failed handle signum (process-protocol:process-error-message c)))))))
 
 (defun %signal-group (handle signum)
   "Send SIGNUM to HANDLE's process group. HANDLE was launched with
@@ -482,11 +478,15 @@ A failed killpg(2) other than ESRCH signals PROCESS-SIGNAL-ERROR (#46)."
     (if (null pid)
         (%signal-live-child handle signum)
         (when (%group-may-signal-p handle)
-          (when (eq :gone (%check-signal-status handle signum "killpg(2)"
-                                                (%send-group-signal pid signum)))
-            ;; Empty now: once the leader is reaped the id may be reused.
-            (when (process-protocol:process-exit-code handle)
-              (setf (handle-group-alive% handle) nil)))))))
+          (let ((status (%send-group-signal pid signum)))
+            (cond ((eq status :gone)
+                   ;; Empty now: once the leader is reaped the id may be reused.
+                   (when (process-protocol:process-exit-code handle)
+                     (setf (handle-group-alive% handle) nil)))
+                  (status
+                   (%signal-failed handle signum
+                                   (format nil "killpg(2) of signal ~D failed (errno ~D)"
+                                           signum status)))))))))
 
 (defmethod process-protocol:process-send-signal
     ((handle uiop-process-handle) signum &key tree)

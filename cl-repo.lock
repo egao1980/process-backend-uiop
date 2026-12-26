@@ -9,28 +9,28 @@
   "sha256:218ba15a34f1f188d553984d49ef1c5883d5099305b0a007d70b3deb74c58134")
  (:system "bordeaux-threads" :version "0.9.4.1" :index-digest
   "sha256:6aea44ac7fd7d2f0275fc6639b689f70431e51846f9faa2422f290e7a845463a"
-  :registry "https://ghcr.io" :lisps ("ccl"))
+  :registry "https://ghcr.io" :lisps ("abcl" "ccl"))
  (:system "concurrency-protocol" :version "0.2.0" :index-digest
   "sha256:97eb1515baad40e0a985783f08dc602bd6d22c1f4bdbc4c35e19ab983060c522"
   :registry "https://ghcr.io" :source-digest
   "sha256:9a0f84fe028dc6927e8a9c94cb42736a1bb8e692eb705e73d6d4db80d5059771")
  (:system "dissect" :version "1.0.0" :index-digest
   "sha256:64c43441ed71b129ec7972e9f62279bfdb0c781a1c95441e781be98732ad9c6b"
-  :registry "https://ghcr.io" :lisps ("ccl"))
+  :registry "https://ghcr.io" :lisps ("abcl" "ccl"))
  (:system "encoding-protocol" :version "0.25.0" :index-digest
   "sha256:32fafc7d46d7db0a46527855f804a56bc59995c06f5645e4dc3d974b5f0cebff"
-  :registry "https://ghcr.io")
+  :registry "https://ghcr.io" :source-digest
+  "sha256:261b3cfb3c719384b8637383e27f70bff08d900be296474b69d28efbad13f52c")
  (:system "global-vars" :version "1.0.0" :index-digest
   "sha256:2ee2b7ba9d2cc298cb8d4556822c7aded9437e3ce080e1162f9da5c3a5ac0fd7"
-  :registry "https://ghcr.io" :lisps ("ccl"))
+  :registry "https://ghcr.io" :lisps ("abcl" "ccl"))
  (:system "locale-protocol" :version "0.2.0" :index-digest
   "sha256:0bb6368e1587d29dc589bac6a5f598836ae346f2ad47daf7f919ef599ca42ed4"
   :registry "https://ghcr.io" :source-digest
   "sha256:fae6671be4f9f7b98b90269688ca706ff5b4dfd57b3257758bc08071cebce6f9")
- (:system "process-protocol" :version "0.17.0" :index-digest
-  "sha256:3bc38aecefe8543139a069354c633fb76b2388dc76b03bea2eeac250d4674234"
-  :registry "https://ghcr.io" :source-digest
-  "sha256:47638667b42615acfdb82c68cf2dee42ca81bb7f7ec6a5d2ee1bfeb7624fab94")
+ (:system "process-protocol" :version "0.18.0" :index-digest
+  "sha256:85da43a2d6672d802913dd4a7b8b3f60658cce930a02a8c5f03946a0488b0c37"
+  :registry "https://ghcr.io")
  (:system "rove" :version "0.15.1" :index-digest
   "sha256:352f0c047606faff941e6b55372ac032a2ff8d754965e9ffd2b2d4e9f208b3aa"
   :registry "https://ghcr.io")
@@ -43,14 +43,14 @@
   "sha256:aa16f52d6ba1d1ab0fed8895b686fa927c3ad15baabee1f28b80c00609ddd772")
  (:system "trivial-garbage" :version "0.21.2" :index-digest
   "sha256:2102aeefb7576aa2c30db2cacc83509cde10782ca7ff7aafad214d3d4b8b487a"
-  :registry "https://ghcr.io" :lisps ("ccl"))
+  :registry "https://ghcr.io" :lisps ("abcl" "ccl"))
  (:system "trivial-gray-streams" :version "2.1.0.1" :index-digest
   "sha256:1f7be86321371fe6541d1e721e6785104b78e6648c48bbd385bba21b6e4dbb99"
   :registry "https://ghcr.io"))
 ;;; the project files this lock was resolved from
 (:inputs
  (("process-backend-uiop.asd"
-   "sha256:6211a2da2f2e9182eef09c44c58ea647bfe3f6e7e445da9e7c95efe145f1c3e6")))
+   "sha256:eee67a990b507dfbc6a53d70cdb4086e9a07fa50e4791bfa69269eaec49b0004")))
 ;;; the Lisps this lock was resolved for, with their features
 (:lisps
  (("sbcl" :features
@@ -64,6 +64,12 @@
     :sb-core-compression :sb-ldb :sb-package-locks :sb-thread :sb-unicode :sbcl
     :unix)
    :systems nil)
+  ("abcl" :features
+   (:asdf3.3 :asdf3.2 :asdf3.1 :asdf3 :asdf2 :asdf :os-macosx :os-unix
+    :asdf-unicode :ros.init :nio :virtual-threads :aarch64 :unix :darwin
+    :java-27 :jvm-27.0.1.1 :armedbear :abcl :common-lisp :ansi-cl :cdr6 :mop
+    :package-local-nicknames)
+   :systems ("asdf" "asdf-package-system" "uiop"))
   ("ccl" :features
    (:asdf3.3 :asdf3.2 :asdf3.1 :asdf3 :asdf2 :asdf :os-macosx :os-unix
     :asdf-unicode :ros.init :primary-classes :common-lisp :openmcl :ccl

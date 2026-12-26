@@ -18,10 +18,6 @@
     (declare (ignore pgid))
     t)
 
-  (defun %kill-status (result)
-    "RESULT of kill(2) → NIL on success, else T (no errno reader)."
-    (if (eql result 0) nil t))
-
   (defun %send-group-signal (pid signum)
     (declare (ignore pid signum))
     (error 'process-protocol:process-not-supported
@@ -66,31 +62,6 @@ directory is the user's own)."
   "Windows: taskkill /T. Other Unix Lisps: their run-program does not promise a
 new group."
   (process-protocol:windows-p))
-
-;;; Child signals: kill(2) on Unix SBCL (sbcl-unix.lisp), ECL and CCL
-
-#+(and ecl (not (or win32 windows)))
-(defun %send-pid-signal (pid signum)
-  "Send SIGNUM to PID with ECL's killpid. → NIL when sent, else T (ECL gives no
-errno)."
-  (%kill-status (si:killpid pid signum)))
-
-#+(and ccl (not (or win32 windows)))
-(defun %send-pid-signal (pid signum)
-  "kill(2) PID with SIGNUM. → NIL when sent, else T (CCL exports no errno reader)."
-  (%kill-status (ccl:external-call "kill" :int pid :int signum :int)))
-
-#-(and (or sbcl ecl ccl) (not (or win32 windows)))
-(defun %send-pid-signal (pid signum)
-  (declare (ignore pid signum))
-  (error 'process-protocol:process-not-supported
-         :message "child signal delivery is unsupported on this platform"))
-
-#+(and (or ecl ccl) (not (or win32 windows)))
-(defun %signal-delivery-supported-p () t)
-
-#-(and (or sbcl ecl ccl) (not (or win32 windows)))
-(defun %signal-delivery-supported-p () nil)
 
 ;;; Exec failure: these Lisps report it as an ordinary child exit on Unix.
 
