@@ -126,3 +126,89 @@
                  'process-protocol:process-error))
     (ok (signals (process-protocol:launch '("cat") :external-format :base64)
                  'process-protocol:process-error))))
+
+;;; :REPLACEMENT in :EXTERNAL-FORMAT (#71)
+
+(defun replacing (encoding replacement)
+  (list encoding :replacement replacement))
+
+(deftest launch-replacement-stdout
+  (with-programs ("printf")
+    (flet ((lines (replacement reader)
+             (let ((handle (process-protocol:launch
+                            '("printf" "a\\377bcdef\\nx\\377")
+                            :external-format (replacing :utf-8 replacement))))
+               (unwind-protect (funcall reader (process-protocol:process-stdout handle))
+                 (process-protocol:process-wait handle))))
+           (replaced (control)
+             (substitute (code-char #xFFFD) #\_ control)))
+      (testing "read-line, then a last line without a newline"
+        (ok (equal (list (replaced "a_bcdef") nil (replaced "x_") t :eof)
+                   (lines (code-char #xFFFD)
+                          (lambda (s)
+                            (append (multiple-value-list (read-line s))
+                                    (multiple-value-list (read-line s))
+                                    (list (read-line s nil :eof))))))))
+      (testing "read-char, peek-char, unread-char"
+        (ok (equal '(#\a #\? #\? #\? #\b)
+                   (lines #\?
+                          (lambda (s)
+                            (list (read-char s) (peek-char nil s)
+                                  (let ((char (read-char s))) (unread-char char s) char)
+                                  (read-char s) (read-char s)))))))
+      (testing "read-sequence"
+        (ok (equal (format nil "a?bcdef~%x?")
+                   (lines #\?
+                          (lambda (s)
+                            (let ((buffer (make-string 20)))
+                              (subseq buffer 0 (read-sequence buffer s))))))))
+      (testing "NIL drops the bad byte"
+        (ok (equal "abcdef" (lines nil #'read-line)))))))
+
+(deftest launch-replacement-stderr-multibyte
+  (with-programs ("sh")
+    (let ((handle (process-protocol:launch
+                   (list "sh" "-c" "printf 'a\\201 b\\n' >&2")
+                   :output nil :error-output :stream
+                   :external-format (replacing :shift_jis #\?))))
+      (unwind-protect
+           (ok (equal "a? b" (read-line (process-protocol:process-stderr handle))))
+        (process-protocol:process-wait handle)))))
+
+(deftest launch-replacement-stdin
+  (with-programs ("cat")
+    (flet ((echo (replacement text)
+             (let ((handle (process-protocol:launch
+                            '("cat") :external-format (replacing :iso-8859-1 replacement))))
+               (unwind-protect
+                    (let ((in (process-protocol:process-stdin handle)))
+                      (write-line text in)
+                      (write-char (char text 0) in)
+                      (close in)
+                      (let ((out (process-protocol:process-stdout handle)))
+                        (list (read-line out) (read-line out nil :eof))))
+                 (process-protocol:process-kill handle :force t)
+                 (process-protocol:process-wait handle)))))
+      (ok (equal '("?a?" "?") (echo #\? "中a文")))
+      (ok (equal '("a" :eof) (echo nil "中a文")))
+      (testing "a replacement the encoding cannot hold: writing stays strict"
+        (ok (signals (echo (code-char #xFFFD) "中")
+                     'encoding-protocol:encoding-transcode-error))))))
+
+(deftest run-replacement
+  (with-programs ("printf")
+    (flet ((out (format &rest options)
+             (nth-value 1 (apply #'process-protocol:run '("printf" "a\\377bcdef")
+                                 :output :string :external-format format options))))
+      (ok (equal "a?bcdef" (out (replacing :utf-8 #\?))))
+      (ok (equal "abcdef" (out (replacing :utf-8 nil))))
+      (ok (equal "a?b" (out (replacing :utf-8 #\?) :output-limit 3)))
+      (ok (signals (out '(:utf-8)) 'process-protocol:process-error)))))
+
+(deftest external-format-option-refused
+  (with-programs ("cat")
+    (dolist (format '((:utf-8 :newline :crlf) (:utf-8 :replacement) (:utf-8 :replacement "??")))
+      (ok (signals (process-protocol:launch '("cat") :external-format format)
+                   'process-protocol:process-error))
+      (ok (signals (process-protocol:run '("cat") :input "a" :output :string :external-format format)
+                   'process-protocol:process-error)))))

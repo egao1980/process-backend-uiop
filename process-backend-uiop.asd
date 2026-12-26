@@ -4,12 +4,13 @@
   :author "Nikolai Matiushev"
   :license "MIT"
   :depends-on ((:version "process-protocol" "0.17.0")
-               (:version "encoding-protocol" "0.21.0") "encoding-protocol/text-stream" (:version "concurrency-protocol" "0.2.0"))
+               (:version "encoding-protocol" "0.24.0") "encoding-protocol/text-stream" (:version "concurrency-protocol" "0.2.0") "trivial-gray-streams")
 
   :serial t
   :pathname "src"
   :components ((:file "package")
                (:file "handle")
+               (:file "replacing-stream")
                (:file "sbcl-unix" :if-feature (:and :sbcl (:not (:or :win32 :windows))))
                (:file "sbcl-windows" :if-feature (:and :sbcl (:or :win32 :windows)))
                (:file "portable")
