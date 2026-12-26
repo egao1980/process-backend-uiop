@@ -68,8 +68,8 @@ new group."
 ;;; Exec failure: these Lisps report it as an ordinary child exit on Unix.
 
 (defun %exec-failure-is-exit-p ()
-  #+(or ccl ecl) t
-  #-(or ccl ecl) nil)
+  #+(or ccl ecl abcl) t
+  #-(or ccl ecl abcl) nil)
 
 (defun %await-exec (handle)
   "CCL: hold a signal until HANDLE's child is 50 ms old. The forked child keeps
@@ -95,19 +95,3 @@ last: /C or /K), or NIL when this Lisp cannot."
   #+miser (when (subsetp switches '("/d" "/s" "/c" "/e:ON" "/v:OFF") :test #'string-equal)
             line)
   #-(or sbcl ecl clasp miser) nil)
-
-(defun %info-pid (info)
-  "INFO's process id. ABCL: Process.pid() (Java 9+); UIOP's PROCESS-INFO-PID
-goes through ABCL's SYS:PROCESS-PID, which reads a private field by
-reflection and fails on Java 17+ (InaccessibleObjectException) unless the
-JVM runs with --add-opens java.base/java.lang=ALL-UNNAMED.
-Workaround (#57): UIOP's private PROCESS slot and ABCL's unexported
-SYS::PROCESS-JPROCESS, kept to this one function until ABCL's
-%PROCESS-PID uses Process.pid() (armedbear/abcl#684); then call
-UIOP:PROCESS-INFO-PID only."
-  #+abcl
-  (let ((process (slot-value info 'uiop/launch-program::process)))
-    (or (ignore-errors (java:jcall "pid" (sys::process-jprocess process)))
-        (uiop:process-info-pid info)))
-  #-abcl
-  (uiop:process-info-pid info))
