@@ -386,16 +386,19 @@ CONTINUE restart (REPORT) that calls CHILD-FN. WHAT names the operation."
 
 (defun %kill-child (handle force)
   "Stop HANDLE's direct child. One that exited meanwhile is no error: Windows
-refuses to end a process that is already ending, and Miser reports that (#49)."
-  (let ((info (handle-info handle)))
+refuses to end a process that is already ending, and Miser reports that (#49).
+Windows: always forced. UIOP's taskkill without /f does nothing to a console
+program, and UIOP ignores that it failed (#75)."
+  (let ((info (handle-info handle))
+        (urgent (or force (uiop:os-windows-p))))
+    (unless urgent (%await-exec handle))
     (handler-bind ((error (lambda (c)
                             (declare (ignore c))
                             (when (loop repeat 20
                                         thereis (not (uiop:process-alive-p info))
                                         do (sleep 0.01))
                               (return-from %kill-child)))))
-      (progn (unless force (%await-exec handle))
-        (uiop:terminate-process info :urgent force)))))
+      (uiop:terminate-process info :urgent urgent))))
 
 (defun %kill-live-child (handle force)
   "Kill HANDLE's direct child unless it was reaped: after the reap its pid may
