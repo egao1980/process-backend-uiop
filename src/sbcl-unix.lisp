@@ -4,8 +4,6 @@
 ;;; feed through sb-alien. Loaded only there (ASDF :if-feature); portable.lisp
 ;;; has the fallbacks.
 
-(defun %signal-delivery-supported-p () t)
-
 (defun %group-signal-supported-p () t)
 
 (defun %group-supported-p () t)
@@ -87,25 +85,12 @@ stop flag is set (process-backend-uiop: a feed outlived its run on Linux CI)."
 (defconstant +esrch+ 3
   "ESRCH: the same number on Linux, macOS and the BSDs.")
 
-(defun %kill-status (result)
-  "RESULT of kill(2) / killpg(2) → NIL on success, :GONE for ESRCH, else errno."
-  (if (eql result 0)
-      nil
-      (let ((errno (sb-alien:get-errno)))
-        (if (eql errno +esrch+) :gone errno))))
-
-(defun %send-pid-signal (pid signum)
-  "kill(2) PID with SIGNUM. → NIL when sent, :GONE when PID no longer exists
-(ESRCH), else errno."
-  (%kill-status
-   (sb-alien:alien-funcall
-    (sb-alien:extern-alien "kill" (function sb-alien:int sb-alien:int sb-alien:int))
-    pid signum)))
-
 (defun %send-group-signal (pid signum)
   "killpg(2) PID's process group with SIGNUM. → NIL when sent, :GONE when the
 group no longer exists (ESRCH), else errno."
-  (%kill-status (%killpg pid signum)))
+  (unless (eql (%killpg pid signum) 0)
+    (let ((errno (sb-alien:get-errno)))
+      (if (eql errno +esrch+) :gone errno))))
 
 (defun %restrict-file (path)
   "Make PATH readable and writable by its owner only (0600), before anything is

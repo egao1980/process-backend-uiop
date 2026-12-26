@@ -13,9 +13,20 @@
 (defun %empty-octets ()
   (make-array 0 :element-type '(unsigned-byte 8)))
 
-(defun %encoding (external-format)
-  "Encoding name for EXTERNAL-FORMAT (a keyword, or a list headed by one)."
-  (if (consp external-format) (first external-format) external-format))
+(defun %text-format (external-format command)
+  "EXTERNAL-FORMAT, an encoding name or (NAME [:REPLACEMENT char-or-NIL]), as
+(NAME . OPTIONS), OPTIONS a plist DECODE-OCTETS takes. NIL: the current locale's
+encoding. PROCESS-ERROR for an option this backend cannot honour (#71)."
+  (cond ((null external-format) (list (%default-external-format command)))
+        ((atom external-format) (list external-format))
+        ((loop for (key . more) on (rest external-format) by #'cddr
+               always (and (eq key :replacement) more
+                           (typep (first more) '(or null character))))
+         external-format)
+        (t (error 'process-protocol:process-error
+                  :command command
+                  :message (format nil "external format ~s: the only option is :replacement, a character or nil"
+                                   external-format)))))
 
 (defun %wrap (command message cause)
   (error 'process-protocol:process-error
@@ -422,43 +433,39 @@ new process leads a group with that id (#46). Once false it stays false."
 ;;; Explicit child signals (process-protocol 0.13.0, #42)
 ;;;
 ;;; PROCESS-SEND-SIGNAL is separate from PROCESS-KILL so older backends never
-;;; receive an explicit signal through extra keywords to KILL. Unix SBCL, ECL
-;;; and CCL send the numeric signal with kill(2); SBCL sends :tree t to the
+;;; receive an explicit signal through extra keywords to KILL. A direct child
+;;; gets it from PROCESS-PROTOCOL:SIGNAL-PID (#68); SBCL sends :tree t to the
 ;;; group with killpg(2), reusing the launch-time group check and the reap-time
 ;;; group lifetime (#40). UIOP / SBCL cannot start a Windows child in a new
 ;;; console process group, so Windows signals PROCESS-NOT-SUPPORTED rather
 ;;; than falling back to termination.
 
-(defun %require-signal-support ()
-  (unless (%signal-delivery-supported-p)
-    (error 'process-protocol:process-not-supported
-           :message "child signal delivery is unsupported on this platform")))
-
-(defun %check-signal-status (handle signum target status)
-  "Signal PROCESS-SIGNAL-ERROR for a failed delivery STATUS (%KILL-STATUS) other
-than :GONE, with a CONTINUE restart that returns without sending (#46)."
-  (when (and status (not (eq status :gone)))
-    (restart-case
-        (error 'process-protocol:process-signal-error
-               :signum signum :command (handle-command handle)
-               :message (format nil "~A of signal ~D failed~@[ (errno ~D)~]"
-                                target signum (and (integerp status) status)))
-      (continue ()
-        :report "Return without sending the signal."
-        nil)))
-  status)
+(defun %signal-failed (handle signum message)
+  "PROCESS-SIGNAL-ERROR for HANDLE, with a CONTINUE restart that returns without
+sending (#46)."
+  (restart-case
+      (error 'process-protocol:process-signal-error
+             :signum signum :command (handle-command handle) :message message)
+    (continue ()
+      :report "Return without sending the signal."
+      nil)))
 
 (defun %signal-live-child (handle signum)
   "Send SIGNUM to HANDLE's direct child unless it was reaped: after the reap its
 pid may belong to another process (#40). Checking reaps an exited child.
-A failed kill(2) other than ESRCH signals PROCESS-SIGNAL-ERROR (#46)."
-  (%require-signal-support)
+A refused signal is a PROCESS-SIGNAL-ERROR (#46)."
+  ;; SIGNAL-PID would end a Windows child for :TERM: no fallback to that here.
+  (when (uiop:os-windows-p)
+    (error 'process-protocol:process-not-supported
+           :message "child signal delivery is unsupported on this platform"))
   (unless (process-protocol:process-exit-code handle)
     (let ((pid (handle-pid handle)))
       (unless (typep pid '(integer 1))
         (error 'process-protocol:process-not-supported
                :message "child signal delivery needs a known child pid"))
-      (%check-signal-status handle signum "kill(2)" (%send-pid-signal pid signum)))))
+      (handler-case (process-protocol:signal-pid pid signum)
+        (process-protocol:process-signal-error (c)
+          (%signal-failed handle signum (process-protocol:process-error-message c)))))))
 
 (defun %signal-group (handle signum)
   "Send SIGNUM to HANDLE's process group. HANDLE was launched with
@@ -471,11 +478,15 @@ A failed killpg(2) other than ESRCH signals PROCESS-SIGNAL-ERROR (#46)."
     (if (null pid)
         (%signal-live-child handle signum)
         (when (%group-may-signal-p handle)
-          (when (eq :gone (%check-signal-status handle signum "killpg(2)"
-                                                (%send-group-signal pid signum)))
-            ;; Empty now: once the leader is reaped the id may be reused.
-            (when (process-protocol:process-exit-code handle)
-              (setf (handle-group-alive% handle) nil)))))))
+          (let ((status (%send-group-signal pid signum)))
+            (cond ((eq status :gone)
+                   ;; Empty now: once the leader is reaped the id may be reused.
+                   (when (process-protocol:process-exit-code handle)
+                     (setf (handle-group-alive% handle) nil)))
+                  (status
+                   (%signal-failed handle signum
+                                   (format nil "killpg(2) of signal ~D failed (errno ~D)"
+                                           signum status)))))))))
 
 (defmethod process-protocol:process-send-signal
     ((handle uiop-process-handle) signum &key tree)
@@ -579,20 +590,22 @@ PROCESS-PROTOCOL:NORMALIZE-CAPTURE (which refuses :INHERIT)."
 (defun %captured-p (kind)
   (member kind '(:octets :string)))
 
-(defun %decode (octets kind encoding command &optional truncated)
-  "Captured OCTETS as KIND: NIL → empty octets, :OCTETS → OCTETS, :STRING → decoded.
-TRUNCATED: OCTETS were cut at the output limit; a character split by the cut
-is dropped (any encoding)."
+(defun %decode (octets kind text-format command &optional truncated)
+  "Captured OCTETS as KIND: NIL → empty octets, :OCTETS → OCTETS, :STRING → decoded
+in TEXT-FORMAT (%TEXT-FORMAT). TRUNCATED: OCTETS were cut at the output limit; a
+character split by the cut is dropped (any encoding)."
   (ecase kind
     ((nil) (%empty-octets))
     (:inherit nil)
     (:octets octets)
     (:string
-     (handler-case (values (encoding-protocol:decode-octets
-                            octets :encoding encoding
-                            :incomplete (if truncated :drop :error)))
-       (encoding-protocol:encoding-error (c)
-         (%wrap command (format nil "cannot decode output as ~a" encoding) c))))))
+     (destructuring-bind (encoding &rest options) text-format
+       (handler-case (values (apply #'encoding-protocol:decode-octets
+                                    octets :encoding encoding
+                                    :incomplete (if truncated :drop :error)
+                                    options))
+         (encoding-protocol:encoding-error (c)
+           (%wrap command (format nil "cannot decode output as ~a" encoding) c)))))))
 
 (defun %read-octets-limited (path limit)
   "The first LIMIT octets of PATH (all with LIMIT NIL). → (values octets truncated-p)."
@@ -604,12 +617,12 @@ is dropped (any encoding)."
       (values (if (= got n) v (subseq v 0 got))
               (and limit (> size limit))))))
 
-(defun %capture (path kind encoding command limit)
+(defun %capture (path kind text-format command limit)
   "PATH's captured output as KIND. → (values decoded truncated-p)."
   (if (%captured-p kind)
       (multiple-value-bind (octets truncated) (%read-octets-limited path limit)
-        (values (%decode octets kind encoding command truncated) truncated))
-      (values (%decode nil kind encoding command) nil)))
+        (values (%decode octets kind text-format command truncated) truncated))
+      (values (%decode nil kind text-format command) nil)))
 
 ;;; Pipe capture
 ;;;
@@ -835,7 +848,7 @@ A launch error is wrapped as PROCESS-ERROR naming COMMAND."
     ((backend uiop-process-backend) command
      &key input (output :octets) (error-output :octets error-output-p) (error nil error-p)
        directory env (env-mode :merge) timeout discard-stderr shell
-       (external-format nil external-format-p) process-group output-limit)
+       external-format process-group output-limit)
   (declare (ignore backend))
   (check-type timeout (or null (real 0)))
   (check-type output-limit (or null (integer 0)))
@@ -845,13 +858,13 @@ A launch error is wrapped as PROCESS-ERROR naming COMMAND."
                          (error-output-p (%capture-kind error-output :error-output))
                          (error-p (%capture-kind error :error))
                          (t :octets)))
-         (encoding (cond (external-format-p (%encoding external-format))
-                         ;; The locale is read only when text is encoded or decoded.
-                         ((or (eq out-kind :string) (eq err-kind :string)
-                              (stringp input)
-                              (and (streamp input)
-                                   (not (subtypep (stream-element-type input) '(unsigned-byte 8)))))
-                          (%default-external-format command))))
+         (text-format (when (or external-format
+                                ;; The locale is read only when text is encoded or decoded.
+                                (eq out-kind :string) (eq err-kind :string)
+                                (stringp input)
+                                (and (streamp input)
+                                     (not (subtypep (stream-element-type input) '(unsigned-byte 8)))))
+                        (%text-format external-format command)))
          (pipes (%pipe-capture-p))
          (temps '())
          (handle nil)
@@ -860,7 +873,7 @@ A launch error is wrapped as PROCESS-ERROR naming COMMAND."
          (finished nil))
     (multiple-value-bind (cmd env-keys) (%command-and-env command shell env env-mode directory)
       (unwind-protect
-           (let* ((octets (%input-octets (%stdio-spec input) encoding))
+           (let* ((octets (%input-octets (%stdio-spec input) (first text-format)))
                   ;; With pipes, octets go to stdin through a pipe: no file
                   ;; holds them (process-protocol#29).
                   (fed (and pipes (typep octets 'octets)))
@@ -904,13 +917,13 @@ A launch error is wrapped as PROCESS-ERROR naming COMMAND."
                          (%join-drain err-drain handle deadline command)
                        (setf finished t)
                        (values code
-                               (%decode out out-kind encoding command out-cut)
-                               (%decode err err-kind encoding command err-cut)
+                               (%decode out out-kind text-format command out-cut)
+                               (%decode err err-kind text-format command err-cut)
                                (%truncated out-cut err-cut))))
                    (multiple-value-bind (out out-cut)
-                       (%capture out-file out-kind encoding command output-limit)
+                       (%capture out-file out-kind text-format command output-limit)
                      (multiple-value-bind (err err-cut)
-                         (%capture err-file err-kind encoding command output-limit)
+                         (%capture err-file err-kind text-format command output-limit)
                        (setf finished t)
                        (values code out err (%truncated out-cut err-cut)))))))
         ;; Leaving early (timeout, unwind) kills the child (its tree with
@@ -920,34 +933,39 @@ A launch error is wrapped as PROCESS-ERROR naming COMMAND."
         (%stop-feed feed feed-stream)
         (mapc #'uiop:delete-file-if-exists temps)))))
 
-(defun %attach-text-streams (handle encoding)
-  "Wrap HANDLE's octet pipes as ENCODING text streams (encoding-protocol, line
-ends untranslated). An encoding a text stream cannot take: kill and reap the
-child, close its pipes, then PROCESS-ERROR."
-  (handler-case
-      (setf (handle-text-streams% handle)
-            (mapcar (lambda (pipe)
-                      (when pipe (encoding-protocol:make-text-stream pipe :encoding encoding :line-end :lf)))
-                    (list (%pipe-stdin handle) (%pipe-stdout handle) (%pipe-stderr handle))))
-    (encoding-protocol:encoding-error (c)
-      (%kill-and-reap handle)
-      (uiop:close-streams (handle-info handle))
-      (%wrap (handle-command handle) (format nil "cannot use encoding ~s for the pipes" encoding) c))))
+(defun %attach-text-streams (handle text-format)
+  "Wrap HANDLE's octet pipes as text streams in TEXT-FORMAT (%TEXT-FORMAT), line
+ends untranslated, replacing what does not transcode when it has :REPLACEMENT.
+An encoding a text stream cannot take: kill and reap the child, close its
+pipes, then PROCESS-ERROR."
+  (destructuring-bind (encoding &rest options) text-format
+    (flet ((text-stream (pipe direction)
+             (when pipe
+               (let ((text (encoding-protocol:make-text-stream pipe :encoding encoding :line-end :lf)))
+                 (if options
+                     (%make-replacing-stream text direction (getf options :replacement))
+                     text)))))
+      (handler-case
+          (setf (handle-text-streams% handle)
+                (list (text-stream (%pipe-stdin handle) :output)
+                      (text-stream (%pipe-stdout handle) :input)
+                      (text-stream (%pipe-stderr handle) :input)))
+        (encoding-protocol:encoding-error (c)
+          (%kill-and-reap handle)
+          (uiop:close-streams (handle-info handle))
+          (%wrap (handle-command handle) (format nil "cannot use encoding ~s for the pipes" encoding) c))))))
 
 (defmethod process-protocol:backend-launch
     ((backend uiop-process-backend) command
      &key input output (error-output nil error-output-p) error directory env
-       (env-mode :merge) shell element-type (external-format nil external-format-p) process-group)
+       (env-mode :merge) shell element-type external-format process-group)
   (declare (ignore backend))
   (when process-group (%check-group-request command input))
   (let* ((element-type (process-protocol:normalize-element-type element-type))
          (error-output (if error-output-p error-output error))
-         (text-p (subtypep element-type 'character))
          ;; The locale is read only for character streams.
-         (encoding (when text-p
-                     (if (and external-format-p external-format)
-                         (%encoding external-format)
-                         (%default-external-format command)))))
+         (text-format (when (subtypep element-type 'character)
+                        (%text-format external-format command))))
     (multiple-value-bind (cmd env-keys) (%command-and-env command shell env env-mode directory)
       ;; Character pipes are octet pipes under encoding-protocol text streams, so
       ;; the Lisp's own external formats do not limit them (#65).
@@ -956,9 +974,9 @@ child, close its pipes, then PROCESS-ERROR."
                      (%launch command cmd (%stdio-spec (or input :stream)) (%stdio-spec (or output :stream))
                               (%stdio-spec (or error-output :stream))
                               directory env-keys
-                              :element-type (if text-p '(unsigned-byte 8) element-type))
+                              :element-type (if text-format '(unsigned-byte 8) element-type))
                      process-group)))
-        (when text-p (%attach-text-streams handle encoding))
+        (when text-format (%attach-text-streams handle text-format))
         handle))))
 
 (defmethod process-protocol:process-wait ((handle uiop-process-handle) &key timeout)

@@ -1,15 +1,16 @@
 (defsystem "process-backend-uiop"
-  :version "0.8.1"
+  :version "0.9.0"
   :description "UIOP backend for process-protocol"
   :author "Nikolai Matiushev"
   :license "MIT"
-  :depends-on ((:version "process-protocol" "0.17.0")
-               (:version "encoding-protocol" "0.21.0") "encoding-protocol/text-stream" (:version "concurrency-protocol" "0.2.0"))
+  :depends-on ((:version "process-protocol" "0.18.0")
+               (:version "encoding-protocol" "0.24.0") "encoding-protocol/text-stream" (:version "concurrency-protocol" "0.2.0") "trivial-gray-streams")
 
   :serial t
   :pathname "src"
   :components ((:file "package")
                (:file "handle")
+               (:file "replacing-stream")
                (:file "sbcl-unix" :if-feature (:and :sbcl (:not (:or :win32 :windows))))
                (:file "sbcl-windows" :if-feature (:and :sbcl (:or :win32 :windows)))
                (:file "portable")
@@ -17,7 +18,7 @@
   :in-order-to ((test-op (test-op "process-backend-uiop/tests"))))
 
 (defsystem "process-backend-uiop/tests"
-  :depends-on ("process-backend-uiop" (:version "process-protocol" "0.17.0")
+  :depends-on ("process-backend-uiop" (:version "process-protocol" "0.18.0")
                (:version "locale-protocol" "0.2.0")
                (:version "rove" "0.15.1") (:version "rove-fixtures" "0.1.2"))
   :pathname "tests"

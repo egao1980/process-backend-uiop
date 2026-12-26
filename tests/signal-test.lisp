@@ -174,8 +174,11 @@
            (h (process-protocol:launch '("sleep" "30") :process-group group)))
       (unwind-protect
            (progn
-             (ok (signals (process-protocol:process-send-signal h 999)
-                          'process-protocol:process-signal-error))
+             (ok (equal '("sleep" "30")
+                        (handler-case (process-protocol:process-send-signal h 999)
+                          (process-protocol:process-signal-error (c)
+                            (process-protocol:process-error-command c))))
+                 "the condition names the command")
              (ok (eq t (handler-bind ((process-protocol:process-signal-error #'continue))
                          (process-protocol:process-send-signal h 999)))
                  "CONTINUE returns T")
