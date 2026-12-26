@@ -952,17 +952,15 @@ ends untranslated, replacing what does not transcode when it has :REPLACEMENT.
 An encoding a text stream cannot take: kill and reap the child, close its
 pipes, then PROCESS-ERROR."
   (destructuring-bind (encoding &rest options) text-format
-    (flet ((text-stream (pipe direction)
+    (flet ((text-stream (pipe)
              (when pipe
-               (let ((text (encoding-protocol:make-text-stream pipe :encoding encoding :line-end :lf)))
-                 (if options
-                     (%make-replacing-stream text direction (getf options :replacement))
-                     text)))))
+               (apply #'encoding-protocol:make-text-stream pipe
+                      :encoding encoding :line-end :lf options))))
       (handler-case
           (setf (handle-text-streams% handle)
-                (list (text-stream (%pipe-stdin handle) :output)
-                      (text-stream (%pipe-stdout handle) :input)
-                      (text-stream (%pipe-stderr handle) :input)))
+                (list (text-stream (%pipe-stdin handle))
+                      (text-stream (%pipe-stdout handle))
+                      (text-stream (%pipe-stderr handle))))
         (encoding-protocol:encoding-error (c)
           (%kill-and-reap handle)
           (%child-close-streams (handle-info handle))
