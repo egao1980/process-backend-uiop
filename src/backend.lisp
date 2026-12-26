@@ -927,7 +927,7 @@ child, close its pipes, then PROCESS-ERROR."
   (handler-case
       (setf (handle-text-streams% handle)
             (mapcar (lambda (pipe)
-                      (when pipe (encoding-protocol:make-text-stream pipe :encoding encoding)))
+                      (when pipe (encoding-protocol:make-text-stream pipe :encoding encoding :line-end :lf)))
                     (list (%pipe-stdin handle) (%pipe-stdout handle) (%pipe-stderr handle))))
     (encoding-protocol:encoding-error (c)
       (%kill-and-reap handle)
