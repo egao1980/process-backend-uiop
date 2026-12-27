@@ -10,10 +10,12 @@
  (:system "bordeaux-threads" :version "0.9.4.1" :index-digest
   "sha256:6aea44ac7fd7d2f0275fc6639b689f70431e51846f9faa2422f290e7a845463a"
   :registry "https://ghcr.io" :lisps ("abcl" "ccl"))
- (:system "concurrency-protocol" :version "0.2.0" :index-digest
-  "sha256:97eb1515baad40e0a985783f08dc602bd6d22c1f4bdbc4c35e19ab983060c522"
-  :registry "https://ghcr.io" :source-digest
-  "sha256:9a0f84fe028dc6927e8a9c94cb42736a1bb8e692eb705e73d6d4db80d5059771")
+ (:system "buffer-protocol" :version "0.7.0" :index-digest
+  "sha256:f8413c2badcde360e967ed1e7e8116445485aabdaacd6abae8e96437bb59e8c1"
+  :registry "https://ghcr.io")
+ (:system "concurrency-protocol" :version "0.4.1" :index-digest
+  "sha256:dbbce90e839aaa288f69807dd210aef11e290d1050873bf2ed9f3b0def9b2bde"
+  :registry "https://ghcr.io")
  (:system "dissect" :version "1.0.0" :index-digest
   "sha256:64c43441ed71b129ec7972e9f62279bfdb0c781a1c95441e781be98732ad9c6b"
   :registry "https://ghcr.io" :lisps ("abcl" "ccl"))
@@ -50,7 +52,7 @@
 ;;; the project files this lock was resolved from
 (:inputs
  (("process-backend-uiop.asd"
-   "sha256:24f8b75411e846f80be9cb54dab4de3b3f238a8995b896b2d19b92fb9af2053d")))
+   "sha256:0bec0ea6a34aab6ed02be552454f95a8c0c4865e83e71c198e21e0127a36c5d4")))
 ;;; the Lisps this lock was resolved for, with their features
 (:lisps
  (("sbcl" :features
