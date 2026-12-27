@@ -4,11 +4,15 @@
 ;;; sbcl-unix.lisp and sbcl-windows.lisp define. Each top-level form here is
 ;;; one choice; backend.lisp has no reader conditionals.
 
-;;; Not SBCL on Unix
+;;; Process groups where unix-group.lisp is not loaded
 
-#-(and sbcl (not (or win32 windows)))
+#-(and (or sbcl miser) (not (or win32 windows)))
 (progn
   (defun %group-signal-supported-p () nil)
+
+  (defun %group-launch-keys (process-group)
+    (declare (ignore process-group))
+    '())
 
   (defun %process-group-id (pid)
     (declare (ignore pid))
@@ -21,8 +25,12 @@
   (defun %send-group-signal (pid signum)
     (declare (ignore pid signum))
     (error 'process-protocol:process-not-supported
-           :message "process-group signal delivery is unsupported on this platform"))
+           :message "process-group signal delivery is unsupported on this platform")))
 
+;;; Not SBCL on Unix
+
+#-(and sbcl (not (or win32 windows)))
+(progn
   (defun %feed-stops-itself-p () nil)
 
   (defun %feed-stream (stream octets feed)
@@ -59,7 +67,7 @@ directory is the user's own)."
     (declare (ignore specs))
     (funcall thunk)))
 
-#-sbcl
+#-(or sbcl (and miser (not (or win32 windows))))
 (defun %group-supported-p ()
   "Windows: taskkill /T. Other Unix Lisps: their run-program does not promise a
 new group."
@@ -70,6 +78,12 @@ new group."
 (defun %exec-failure-is-exit-p ()
   #+(or ccl ecl abcl) t
   #-(or ccl ecl abcl) nil)
+
+(defun %parent-finds-program-p ()
+  "Miser's RUN-PROGRAM looks a program up before the fork: a relative path under
+this process's directory, a bare name in its PATH."
+  #+miser t
+  #-miser nil)
 
 (defun %await-exec (handle)
   "CCL: hold a signal until HANDLE's child is 50 ms old. The forked child keeps

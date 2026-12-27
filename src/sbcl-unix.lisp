@@ -4,17 +4,12 @@
 ;;; feed through sb-alien. Loaded only there (ASDF :if-feature); portable.lisp
 ;;; has the fallbacks.
 
-(defun %group-signal-supported-p () t)
-
 (defun %group-supported-p () t)
 
-(defun %process-group-id (pid)
-  "getpgid(2) of PID, or -1 when PID is gone."
-  (%getpgid pid))
-
-(defun %group-has-members-p (pgid)
-  "True while process group PGID has a member (killpg(2) with signal 0)."
-  (zerop (%killpg pgid 0)))
+(defun %group-launch-keys (process-group)
+  "None: a child whose stdin is not inherited always leads a new group."
+  (declare (ignore process-group))
+  '())
 
 (defun %feed-stops-itself-p ()
   "True: a feed thread sees its stop flag and closes the pipe itself."
@@ -31,10 +26,10 @@
    pid))
 
 (defun %killpg (pgid signal)
-  "killpg(2). A group that no longer exists (ESRCH) is not an error."
-  (sb-alien:alien-funcall
-   (sb-alien:extern-alien "killpg" (function sb-alien:int sb-alien:int sb-alien:int))
-   pgid signal))
+  (let ((result (sb-alien:alien-funcall
+                 (sb-alien:extern-alien "killpg" (function sb-alien:int sb-alien:int sb-alien:int))
+                 pgid signal)))
+    (values result (if (eql result 0) 0 (sb-alien:get-errno)))))
 
 (sb-alien:define-alien-type nil
     (sb-alien:struct %pollfd
@@ -81,16 +76,6 @@ stop flag is set (process-backend-uiop: a feed outlived its run on Linux CI)."
                           (cond (n (incf start n))
                                 ((or (eql errno sb-unix:eintr) (eql errno sb-unix:eagain)))
                                 (t (return)))))))))))
-
-(defconstant +esrch+ 3
-  "ESRCH: the same number on Linux, macOS and the BSDs.")
-
-(defun %send-group-signal (pid signum)
-  "killpg(2) PID's process group with SIGNUM. → NIL when sent, :GONE when the
-group no longer exists (ESRCH), else errno."
-  (unless (eql (%killpg pid signum) 0)
-    (let ((errno (sb-alien:get-errno)))
-      (if (eql errno +esrch+) :gone errno))))
 
 (defun %restrict-file (path)
   "Make PATH readable and writable by its owner only (0600), before anything is
