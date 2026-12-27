@@ -1,5 +1,5 @@
 (defsystem "process-backend-uiop"
-  :version "0.9.4"
+  :version "0.10.0"
   :description "UIOP backend for process-protocol"
   :author "Nikolai Matiushev"
   :license "MIT"
@@ -11,6 +11,8 @@
   :components ((:file "package")
                (:file "handle")
                (:file "sbcl-unix" :if-feature (:and :sbcl (:not (:or :win32 :windows))))
+               (:file "miser-unix" :if-feature (:and :miser (:not (:or :win32 :windows))))
+               (:file "unix-group" :if-feature (:and (:or :sbcl :miser) (:not (:or :win32 :windows))))
                (:file "sbcl-windows" :if-feature (:and :sbcl (:or :win32 :windows)))
                (:file "child")
                (:file "abcl" :if-feature :abcl)

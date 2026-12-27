@@ -103,8 +103,10 @@ fallback misses an MSYS grandchild whose Windows parent pid is gone
 (deftest supports-capabilities
   (ok (process-protocol:supports-p :pid))
   (ng (process-protocol:supports-p :no-such-capability))
-  #+sbcl (ok (process-protocol:supports-p :process-group))
-  #-sbcl (when (windows-p) (ok (process-protocol:supports-p :process-group))))
+  ;; Miser: egao1980/miser#28.
+  (if (or (windows-p) (uiop:featurep '(:or :sbcl :miser-process-groups)))
+      (ok (process-protocol:supports-p :process-group))
+      (ng (process-protocol:supports-p :process-group))))
 
 (deftest tree-kill-reaches-grandchild
   (with-tree-kill ("sh" "sleep")

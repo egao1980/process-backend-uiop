@@ -242,38 +242,54 @@ so the other Lisps go through env(1) on Unix."
                      :mode env-mode :case-insensitive nil)
                     :test #'string=)))))
 
-(defun %check-program-present (command directory env env-mode)
-  "For Lisps that report exec failure as an ordinary child exit on Unix
-(%EXEC-FAILURE-IS-EXIT-P): check for a missing file before launching, without
-guessing from the status or stderr. Leave actual executable selection and
-permissions to exec. A bare name is looked up in the child's PATH (ENV /
-ENV-MODE, #58), as env(1) and exec do."
-  (let ((program (first command)))
-    (when (and (uiop:os-unix-p) (stringp program))
-      (flet ((resolve-dir (dir base)
-               (if (or (null dir) (equal dir ""))
-                   base
-                   (uiop:merge-pathnames*
-                    (uiop:ensure-directory-pathname
-                     (if (pathnamep dir) dir (uiop:parse-native-namestring dir)))
-                    base))))
-        (let ((cwd (resolve-dir directory (uiop:getcwd)))
-              (file (uiop:parse-native-namestring program)))
-          (unless (if (find #\/ program)
-                      (uiop:file-exists-p (uiop:merge-pathnames* file cwd))
-                      (loop for entry in (uiop:split-string (or (%child-path env env-mode) "/usr/bin:/bin")
-                                                            :separator ":")
-                            for dir = (resolve-dir entry cwd)
-                            thereis (uiop:file-exists-p (uiop:merge-pathnames* file dir))))
-            (error 'process-protocol:process-error :command command
-                                                   :message (format nil "program not found: ~a" program))))))))
+(defun %find-program (command directory env env-mode)
+  "The file the child of COMMAND (a list argv) is to run, as exec sees it: a
+relative path is under DIRECTORY, a bare name is looked up in the child's PATH
+(ENV / ENV-MODE, #58), as env(1) and exec do. A missing file signals
+PROCESS-ERROR; permissions are left to exec."
+  (flet ((resolve-dir (dir base)
+           (if (or (null dir) (equal dir ""))
+               base
+               (uiop:merge-pathnames*
+                (uiop:ensure-directory-pathname
+                 (if (pathnamep dir) dir (uiop:parse-native-namestring dir)))
+                base))))
+    (let* ((program (first command))
+           (cwd (resolve-dir directory (uiop:getcwd)))
+           (file (uiop:parse-native-namestring program)))
+      (or (if (find #\/ program)
+              (uiop:file-exists-p (uiop:merge-pathnames* file cwd))
+              (loop for entry in (uiop:split-string (or (%child-path env env-mode) "/usr/bin:/bin")
+                                                    :separator ":")
+                    for dir = (resolve-dir entry cwd)
+                    thereis (uiop:file-exists-p (uiop:merge-pathnames* file dir))))
+          (error 'process-protocol:process-error :command command
+                                                 :message (format nil "program not found: ~a" program))))))
+
+(defun %check-program (command directory env env-mode)
+  "COMMAND (a list argv) ready to launch on Unix. Lisps that report an exec
+failure as an ordinary child exit (%EXEC-FAILURE-IS-EXIT-P): signal a missing
+file now, without guessing from the status or stderr. Lisps that look the
+program up in the parent (%PARENT-FINDS-PROGRAM-P): name the file the child
+would find, when DIRECTORY or ENV can make that another one."
+  (cond ((not (and (uiop:os-unix-p) (stringp (first command)))) command)
+        ((%exec-failure-is-exit-p)
+         (%find-program command directory env env-mode)
+         command)
+        ((and (%parent-finds-program-p)
+              (if (find #\/ (first command))
+                  directory
+                  (not (equal (%child-path env env-mode) (uiop:getenv "PATH")))))
+         (cons (uiop:native-namestring (%find-program command directory env env-mode))
+               (rest command)))
+        (t command)))
 
 (defun %command-and-env (command shell env env-mode directory)
   "→ (values uiop-command extra-launch-keys)."
   (check-type env-mode (member :merge :replace))
   (let ((cmd (%normalize-command command shell)))
-    (when (and (%exec-failure-is-exit-p) (consp cmd))
-      (%check-program-present cmd directory env env-mode))
+    (when (consp cmd)
+      (setf cmd (%check-program cmd directory env env-mode)))
     (if (and (null env) (eq env-mode :merge))
         (values cmd '())
         (cond
@@ -296,10 +312,12 @@ ENV-MODE, #58), as env(1) and exec do."
 ;;; Process groups (process-protocol 0.4.0)
 ;;;
 ;;; Unix (SBCL): SBCL's spawn() already makes the child a process-group leader
-;;; (setpgid) whenever stdin is not inherited from the parent; :PROCESS-GROUP T
-;;; refuses inherited stdin and checks getpgid(pid) = pid after the launch.
-;;; The tree kill is killpg(pid, SIGTERM | SIGKILL). Other Unix Lisps: no
-;;; :PROCESS-GROUP (their run-program does not promise a new group).
+;;; (setpgid) whenever stdin is not inherited from the parent. Unix (Miser with
+;;; the feature :MISER-PROCESS-GROUPS): RUN-PROGRAM's :PROCESS-GROUP does it
+;;; (#85). On both, :PROCESS-GROUP T refuses inherited stdin and checks
+;;; getpgid(pid) = pid after the launch. The tree kill is
+;;; killpg(pid, SIGTERM | SIGKILL). Other Unix Lisps: no :PROCESS-GROUP (their
+;;; run-program does not promise a new group).
 ;;; Windows (SBCL): right after CreateProcess the child is put in a new job
 ;;; object (CreateJobObjectW + AssignProcessToJobObject, kernel32 through
 ;;; sb-alien: no native library). Its descendants inherit the job, so the
@@ -321,7 +339,7 @@ ENV-MODE, #58), as env(1) and exec do."
                                    (lisp-implementation-type))))
     ((and (not (process-protocol:windows-p))
           (member input '(t :interactive :inherit)))
-     (%group-error command ":process-group t needs a non-inherited :input (SBCL keeps a child that shares the terminal's stdin in the parent's group)"))))
+     (%group-error command ":process-group t needs a non-inherited :input (a child that shares the terminal's stdin stays in the parent's group)"))))
 
 (defun %make-handle (command info process-group)
   "A handle for INFO. With PROCESS-GROUP on Unix, verify the child leads its group."
@@ -885,7 +903,8 @@ A launch error is wrapped as PROCESS-ERROR naming COMMAND."
                                               ((and pipes err-kind) :stream)
                                               (t err-file))))
                           (apply #'%launch command cmd in out-spec err-spec directory env-keys
-                                 (when pipes (list :element-type '(unsigned-byte 8))))))
+                                 (append (%group-launch-keys process-group)
+                                         (when pipes (list :element-type '(unsigned-byte 8)))))))
                   ;; Drain before anything can block: a full pipe stalls the child.
                   (out-drain (when pipes (%start-drain (%child-stdout info)
                                                        output-limit)))
@@ -959,10 +978,11 @@ pipes, then PROCESS-ERROR."
       ;; the Lisp's own external formats do not limit them (#65).
       (let ((handle (%make-handle
                      command
-                     (%launch command cmd (%stdio-spec (or input :stream)) (%stdio-spec (or output :stream))
-                              (%stdio-spec (or error-output :stream))
-                              directory env-keys
-                              :element-type (if text-format '(unsigned-byte 8) element-type))
+                     (apply #'%launch command cmd (%stdio-spec (or input :stream)) (%stdio-spec (or output :stream))
+                            (%stdio-spec (or error-output :stream))
+                            directory env-keys
+                            :element-type (if text-format '(unsigned-byte 8) element-type)
+                            (%group-launch-keys process-group))
                      process-group)))
         (when text-format (%attach-text-streams handle text-format))
         handle))))

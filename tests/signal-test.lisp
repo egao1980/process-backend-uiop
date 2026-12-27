@@ -8,8 +8,8 @@
 (defun signal-delivery-supported-p ()
   "True when this image can deliver an explicit signal to a child."
   (and (not (windows-p))
-       #+(or sbcl ecl ccl) t
-       #-(or sbcl ecl ccl) nil))
+       #+(or sbcl ecl ccl miser) t
+       #-(or sbcl ecl ccl miser) nil))
 
 (defmacro with-signal-delivery (&body body)
   `(if (signal-delivery-supported-p)
